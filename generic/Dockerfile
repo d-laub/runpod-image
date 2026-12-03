@@ -55,6 +55,13 @@ COPY CLAUDE.md /root/.claude/CLAUDE.md
 # GPU arbitration is flock on /root/.locks/gpuN (see CLAUDE.md "GPUs: locks only").
 RUN mkdir -p /root/.locks
 
+# Tells the Claude Code session that owns a job when its GPU lock sits on an
+# idle or underused card, or when it uses a card without the lock. Started from
+# .bashrc (extend-bashrc.sh); the hook lives next to the daemon, which installs it.
+COPY gpu-lock-monitor.py gpu-lock-hook.sh /opt/gpu-lock-monitor/
+RUN chmod 0755 /opt/gpu-lock-monitor/gpu-lock-monitor.py \
+    && ln -s /opt/gpu-lock-monitor/gpu-lock-monitor.py /usr/local/bin/gpu-lock-monitor
+
 # SSH pubkey auth needs no special handling: HOME is the default /root, so
 # RunPod's setup_ssh writes $PUBLIC_KEY (one key per line) to /root/.ssh/
 # authorized_keys on the container fs, where perms satisfy sshd's StrictModes.

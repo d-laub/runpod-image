@@ -29,6 +29,16 @@ Understand the filesystem model before you store anything.
   without holding its lock — other sessions trust the lock alone.
 - `/root/.locks` is on ephemeral `/root`; the image creates it. Lock files are
   empty and created by `flock` on first use.
+- **A lock is a claim on the whole card, so keep the card busy while you hold it.**
+  Take the lock around the GPU work only: run CPU-only phases (preprocessing,
+  writing results, waiting on other jobs) outside it, and feed the GPU fast
+  enough (data loader workers, batch size) that it isn't waiting on the host.
+  `gpu-lock-monitor` checks every held lock: once one has been held 10 minutes,
+  if its card averaged under 50% utilization over the last 10 (or had nothing
+  on it), it tells the session that launched the job, and wakes it if idle. It
+  also flags any process using a card without its lock. Treat such an alert as
+  a bug in how the job uses the GPU: diagnose, fix, and tell the user.
+  `gpu-lock-monitor status` shows every card, its lock, utilization and owner.
 
 ## Large data (only when a volume is attached)
 

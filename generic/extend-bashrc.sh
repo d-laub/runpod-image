@@ -85,3 +85,9 @@ source /etc/profile.d/cgroup-threads.sh
 if [[ $- == *i* && $PPID == 0 && -z ${ZELLIJ:-} && -x /usr/local/bin/reap-stale-exec ]]; then
     /usr/local/bin/reap-stale-exec "$$"
 fi
+
+# One gpu-lock-monitor per pod (it exits at once if one runs): it tells agents
+# whose GPU lock sits on an underused card. GPU pods only.
+if [[ $- == *i* ]] && command -v nvidia-smi >/dev/null 2>&1 && [[ -x /usr/local/bin/gpu-lock-monitor ]]; then
+    (/usr/local/bin/gpu-lock-monitor start >/dev/null 2>&1 &)
+fi
