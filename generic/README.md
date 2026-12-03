@@ -7,6 +7,7 @@ The base `d-laub/runpod-image:latest` / `:gpu` / `:cpu`. Includes:
 - Rust toolchain (`cargo`, `cargo-binstall`, `cargo-update`)
 - Claude Code + RTK + superpowers plugin + tilth + marimo + RunPod / SeqPro / genoray / GenVarLoader skills
 - `HOME=/root` on the container filesystem — **ephemeral**, wiped on pod stop/redeploy. No network-volume persistence: code is git-tracked and pushed to GitHub, caches are baked into the image, and only large data (project images) lives on a volume via an explicit symlink. See `/root/.claude/CLAUDE.md` (shipped in the image) for the pattern.
+- `gpu-lock-monitor`: watches the `/root/.locks/gpuN` flocks that arbitrate GPUs and tells the Claude Code session owning a job when its lock sits on an idle or underused card (see below)
 - Runtime config of rclone / aws (both `r2-scratch` and default profiles) / wandb / git identity from RunPod template secrets (re-wired into `/root` on every boot)
 
 What it does **not** do: clone any project repo, pull any data. Bring your own. If you want a project-specific bootstrap (clone repo, `pixi install`, `dvc pull`, rclone-data-down), use one of the project-specific flavors (e.g. `gvf-germ-som-{gpu,cpu}`) or fork this one.
@@ -48,3 +49,34 @@ Reference the image in a RunPod template:
 
 No network volume is needed — `HOME=/root` is ephemeral by design. Push code to
 GitHub before stopping a pod; nothing on disk survives a stop/redeploy.
+
+## GPU lock monitor
+
+Agents claim a card with `flock /root/.locks/gpuN` (see `CLAUDE.md`, "GPUs:
+locks only"). A held lock blocks the card for everyone, so a job that holds
+one while the card idles wastes it. `gpu-lock-monitor`
+(`/opt/gpu-lock-monitor/`) finds those jobs and tells the session that
+started them.
+
+- **Start.** Each interactive shell runs `gpu-lock-monitor start`, which
+  launches the daemon unless it already runs (one per pod, held by a flock on
+  `/run/gpu-lock-monitor/monitor.lock`). Log: `/run/gpu-lock-monitor/monitor.log`.
+- **What it checks.** Every 5 s it samples each card's utilization and maps
+  each held lock to its holder. `/proc/locks` hides locks taken from other pid
+  namespaces, so it falls back to the holders' fds. Once a lock has been held
+  10 minutes, it judges the last 10 minutes: **idle** (nothing on the card) or
+  **underused** (mean utilization under 50%). It also flags a process that
+  uses a card for 2 minutes without holding its lock (**unlocked**).
+- **Who hears.** Claude Code jobs inherit `CLAUDE_CODE_SESSION_ID`, so the
+  alert goes to the session that launched the job, even if the job was
+  reparented. The daemon merges `gpu-lock-hook.sh` into
+  `/root/.claude/settings.json` (and re-merges it if the file is rewritten):
+  an async `asyncRewake` watcher wakes an idle agent, and a `PostToolUse` hook
+  adds the alert to a working agent's context. Each alert reaches the main
+  agent once and repeats every 30 minutes while the problem lasts. Jobs
+  started outside Claude Code are logged to `alerts/_unowned.jsonl`.
+- **See it.** `gpu-lock-monitor status` prints every card: utilization now
+  and averaged, lock state, how long held, owning session, and job.
+- **Tune.** `GPU_MON_THRESH` (50), `GPU_MON_WINDOW` (600 s), `GPU_MON_GRACE`
+  (600 s), `GPU_MON_REPEAT` (1800 s), `GPU_MON_INTERVAL` (5 s),
+  `GPU_MON_UNLOCKED_GRACE` (120 s), set in the daemon's environment.
