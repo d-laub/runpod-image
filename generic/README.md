@@ -8,6 +8,7 @@ The base `d-laub/runpod-image:latest` / `:gpu` / `:cpu`. Includes:
 - Claude Code + RTK + superpowers plugin + tilth + marimo + RunPod / SeqPro / genoray / GenVarLoader skills
 - `HOME=/root` on the container filesystem — **ephemeral**, wiped on pod stop/redeploy. No network-volume persistence: code is git-tracked and pushed to GitHub, caches are baked into the image, and only large data (project images) lives on a volume via an explicit symlink. See `/root/.claude/CLAUDE.md` (shipped in the image) for the pattern.
 - `gpu-lock-monitor`: watches the `/root/.locks/gpuN` flocks that arbitrate GPUs and tells the Claude Code session owning a job when its lock sits on an idle or underused card (see below)
+- `persist-claude-logs`: at boot (`/pre_start.sh`), if a volume is mounted at `/workspace`, moves Claude chat logs (`~/.claude/projects`: transcripts + auto-memory; `~/.claude/history.jsonl`) to `/workspace/claude/` and symlinks them back, so `claude --resume` works across restarts. No volume → no-op
 - Runtime config of rclone / aws (both `r2-scratch` and default profiles) / wandb / git identity from RunPod template secrets (re-wired into `/root` on every boot)
 
 What it does **not** do: clone any project repo, pull any data. Bring your own. If you want a project-specific bootstrap (clone repo, `pixi install`, `dvc pull`, rclone-data-down), use one of the project-specific flavors (e.g. `gvf-germ-som-{gpu,cpu}`) or fork this one.

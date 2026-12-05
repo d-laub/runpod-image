@@ -45,8 +45,11 @@ Understand the filesystem model before you store anything.
 Some pods attach a **volume at `/workspace`** (a RunPod network volume, or a
 CoreWeave PVC). It is **small relative to the node's local disk** — typically
 1 TiB against the ~7 TiB on `/` — it is **shared by every session on the pod**,
-and a full volume breaks all of them. The generic image itself does **not** use
-`/workspace` — don't write there unless the project image or pod spec set it up.
+and a full volume breaks all of them. The generic image uses it for one thing
+only: Claude chat logs (`~/.claude/projects`, `~/.claude/history.jsonl`) are
+symlinked to `/workspace/claude/` at boot so transcripts and memory survive
+restarts. Otherwise don't write there unless the project image or pod spec set
+it up.
 
 **What belongs on the volume:** bytes that have no other copy and are expensive
 to reproduce — checkpoints you are still writing, a dataset with no remote

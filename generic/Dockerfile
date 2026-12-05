@@ -44,6 +44,13 @@ COPY cgroup-threads.sh /etc/profile.d/cgroup-threads.sh
 COPY reap-stale-exec.sh /usr/local/bin/reap-stale-exec
 RUN chmod 0755 /usr/local/bin/reap-stale-exec
 
+# Claude chat logs (~/.claude/projects, history.jsonl) move to /workspace/claude
+# and are symlinked back at every boot, when a volume is mounted there.
+# /start.sh runs /pre_start.sh before sshd/Jupyter, so before any session.
+COPY persist-claude-logs.sh /usr/local/bin/persist-claude-logs
+COPY pre_start.sh /pre_start.sh
+RUN chmod 0755 /usr/local/bin/persist-claude-logs /pre_start.sh
+
 # Append runtime secret/git glue to /root/.bashrc.
 COPY extend-bashrc.sh /tmp/extend-bashrc.sh
 RUN cat /tmp/extend-bashrc.sh >> /root/.bashrc && rm /tmp/extend-bashrc.sh
