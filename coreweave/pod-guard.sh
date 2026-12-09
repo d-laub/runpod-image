@@ -28,7 +28,8 @@
 # apps (Claude Code's TUI, vim) are skipped so they aren't drawn over.
 #
 # Spared, so you can still log in and clean up: PID 1, sshd, shells,
-# tmux/screen, editor remote servers, pagers/editors/monitors, and Claude Code.
+# tmux/screen/zellij, editor remote servers, pagers/editors/monitors, and
+# Claude Code sessions, so agents can read the pause notice and act on it.
 # Commands started after the pause (rm, dvc gc, kill) run normally; only if a
 # resource keeps falling by another STEP_PCT does the guard pause again, which
 # catches new writers (e.g. a shell loop launching more jobs).
@@ -68,8 +69,10 @@ resumed_ttl=600   # seconds a "resumed" status stays up for agents to see
 claude_settings=${_POD_GUARD_CLAUDE_SETTINGS:-$HOME/.claude/settings.json}
 hook="$(cd "${BASH_SOURCE[0]%/*}" && pwd)/claude-hook.sh"
 
-spared_comm='^(bash|sh|dash|zsh|fish|sshd|sshd-session|tmux.*|screen|SCREEN|sleep|claude|less|vim|nvim|top|htop|btop|nvtop|watch)$'
-spared_exe='/\.(vscode-server|cursor-server|zed_server)/|zed-remote-server'
+spared_comm='^(bash|sh|dash|zsh|fish|sshd|sshd-session|tmux.*|screen|SCREEN|zellij|sleep|claude|less|vim|nvim|top|htop|btop|nvtop|watch)$'
+# Claude Code's native binary is named by its version (~/.local/share/claude/
+# versions/2.1.340), so its comm is "2.1.340", never "claude": match the path.
+spared_exe='/\.(vscode-server|cursor-server|zed_server)/|zed-remote-server|/claude/versions/'
 
 log() { printf 'pod-guard: %s\n' "$*"; }
 
