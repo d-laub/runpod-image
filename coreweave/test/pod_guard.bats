@@ -136,6 +136,39 @@ wait_state() {
     [ "$st" = S ]
 }
 
+@test "spared comm (zellij) is never paused" {
+    mkdir "$TMPD/spared"
+    make_sleeper "$TMPD/spared/zellij"
+    "$TMPD/spared/zellij" 1000 >/dev/null 2>&1 3>&- &
+    z_pid=$!
+    echo "$z_pid" >>"$TMPD/pids"
+    v=$(spawn_victim)
+    start_guard
+    set_free 1
+    wait_state "$v" T
+    st=$(state "$z_pid")
+    kill "$z_pid"
+    [ "$st" = S ]
+}
+
+@test "Claude Code binary (comm is its version) is never paused" {
+    # The native install runs ~/.local/share/claude/versions/<version>, so comm
+    # is e.g. "2.1.340". A copy of bash under that path has the same comm and exe.
+    d="$TMPD/.local/share/claude/versions"
+    mkdir -p "$d"
+    cp "$(command -v bash)" "$d/2.1.340"
+    "$d/2.1.340" -c "read -rt 1000 <>'$TMPD/fifo'" >/dev/null 2>&1 3>&- &
+    c_pid=$!
+    echo "$c_pid" >>"$TMPD/pids"
+    v=$(spawn_victim)
+    start_guard
+    set_free 1
+    wait_state "$v" T
+    st=$(state "$c_pid")
+    kill "$c_pid"
+    [ "$st" = S ]
+}
+
 @test "guard exit resumes what it paused" {
     v=$(spawn_victim)
     start_guard
