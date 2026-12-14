@@ -29,9 +29,17 @@ spec:
       # features inert (same contract as RunPod template secrets).
       # py-spy/gdb on running processes: the node's kernel.yama.ptrace_scope=1
       # only lets a process trace its own descendants without CAP_SYS_PTRACE.
+      # appArmorProfile: containerd's default AppArmor profile denies every
+      # mount(2), including inside an unprivileged user namespace, which blocks
+      # the Antigravity CLI (agy) terminal sandbox, so agy's Auto mode falls back
+      # to Default ("mount / private: permission denied"). User and mount
+      # namespaces themselves already work. Unconfined lifts only the AppArmor
+      # layer; seccomp and the capability set are unchanged (no SYS_ADMIN).
       securityContext:
         capabilities:
           add: [SYS_PTRACE]
+        appArmorProfile:
+          type: Unconfined
       envFrom:
         - secretRef:
             name: runpod-image-secrets

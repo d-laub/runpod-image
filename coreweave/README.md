@@ -64,6 +64,13 @@ The pod has `CAP_SYS_PTRACE`, so `py-spy dump --pid <pid>` (and `py-spy top`,
 `kernel.yama.ptrace_scope=1` only allows tracing your own child processes,
 e.g. `py-spy record -- python train.py`.
 
+The container runs with AppArmor `Unconfined`. containerd's default profile
+denies all mounts, even inside an unprivileged user namespace, and that blocks
+the Antigravity CLI's terminal sandbox, so `agy` drops from Auto mode to
+Default and asks before every command. Check it with
+`agy --mode auto -p 'reply ok'`: no `--mode auto is not available` warning
+means the sandbox works. Needs Kubernetes 1.30+ for the `appArmorProfile` field.
+
 ## Pod guard
 
 The pod is a bare Pod with `restartPolicy: Never`, so anything that kills the
