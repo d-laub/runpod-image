@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Claude Code hook: delivers gpu-lock-monitor alerts (a GPU lock this session's
-# job holds on an underused card, or a card used without its lock) into the
-# session that owns the job. gpu-lock-monitor installs it in
-# ~/.claude/settings.json for every session on the pod.
+# Claude Code and Antigravity CLI (agy) hook: delivers gpu-lock-monitor alerts
+# (a GPU lock this session's job holds on an underused card, or a card used
+# without its lock) into the session that owns the job. gpu-lock-monitor
+# installs it in ~/.claude/settings.json and ~/.gemini/config/hooks.json for
+# every session on the pod.
 #
 #   gpu-lock-hook.sh watch        async hook with asyncRewake, on SessionStart and
 #                                 PreToolUse(Bash): waits in the background and
@@ -11,19 +12,34 @@
 #                                 One watcher per session; after it fires, the
 #                                 next Bash call arms a new one.
 #   gpu-lock-hook.sh PostToolUse  adds undelivered alerts to the model's context.
+#   gpu-lock-hook.sh agy          agy PreInvocation hook: injects undelivered
+#                                 alerts as a system message before the model
+#                                 call. agy hooks are synchronous, so an idle agy
+#                                 agent hears when its user next writes.
 #
 # Each alert is delivered once per session: both modes advance one shared byte
 # cursor into the session's alerts file under a flock. Only the main agent gets
 # alerts (subagents share its session_id; the main agent owns the session's jobs).
-# Hook input JSON arrives on stdin; session_id and agent_id are used.
+# In agy the session is the root conversation: the monitor files a job under
+# ANTIGRAVITY_ROOT_CONVERSATION_ID, which equals the main agent's conversationId,
+# so a subagent's hook (its own conversationId) finds no alerts.
+# Hook input JSON arrives on stdin; session_id and agent_id (Claude Code) or
+# conversationId (agy) are used.
 
 dir=${GPU_MON_DIR:-/run/gpu-lock-monitor}
 poll=${GPU_MON_WATCH_POLL:-10}
 
 input=$(cat)
 field() { sed -n "s/.*\"$1\" *: *\"\([^\"]*\)\".*/\1/p" <<<"$input" | head -n1; }
-session=$(field session_id)
-[[ -n $session && -z $(field agent_id) ]] || exit 0
+if [[ $1 == agy ]]; then
+    # agy parses stdout as JSON and logs empty output as an error.
+    trap '[[ -n $answered ]] || echo "{}"' EXIT
+    session=$(field conversationId)
+    [[ -n $session ]] || exit 0
+else
+    session=$(field session_id)
+    [[ -n $session && -z $(field agent_id) ]] || exit 0
+fi
 session=${session//[^A-Za-z0-9_-]/_}
 alerts=$dir/alerts/$session.jsonl
 state=$dir/sessions/$session
@@ -58,7 +74,7 @@ case $1 in
         flock -n 9 || exit 0
         claude_pid=${CLAUDE_PID:-$PPID}
         while kill -0 "$claude_pid" 2>/dev/null; do
-            if msg=$(claim); then
+            if msg=$(claim) && [[ -n $msg ]]; then
                 echo "$msg" >&2
                 exit 2
             fi
@@ -66,9 +82,15 @@ case $1 in
         done
         ;;
     PostToolUse)
-        msg=$(claim) || exit 0
+        msg=$(claim) && [[ -n $msg ]] || exit 0
         python3 -c 'import json, sys
 print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": sys.argv[1]}}))' "$msg"
+        ;;
+    agy)
+        msg=$(claim) && [[ -n $msg ]] || exit 0
+        python3 -c 'import json, sys
+print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": sys.argv[1]}}]}))' "$msg" &&
+            answered=1
         ;;
 esac
 exit 0

@@ -45,7 +45,7 @@ on_card() { echo "$1, $2, 1000" >>"$TMPD/apps"; }
 
 monitor() {
     env GPU_MON_LOCKS="$TMPD/locks" GPU_MON_DIR="$TMPD/run" _GPU_MON_SMI="$TMPD/smi" \
-        _GPU_MON_CLAUDE_SETTINGS="$TMPD/settings.json" GPU_MON_INTERVAL=0 GPU_MON_GRACE=0 \
+        _GPU_MON_CLAUDE_SETTINGS="$TMPD/settings.json" _GPU_MON_AGY_HOOKS="$TMPD/gemini/config/hooks.json" GPU_MON_INTERVAL=0 GPU_MON_GRACE=0 \
         GPU_MON_UNLOCKED_GRACE=0 _GPU_MON_TICKS=3 "$@" python3 "$MON" run
 }
 
@@ -98,6 +98,16 @@ hook() { printf '%s' "$2" | env GPU_MON_DIR="$TMPD/run" GPU_MON_WATCH_POLL=0.1 b
     [ "$(kinds "$TMPD/run/alerts/sess-b.jsonl")" = "unlocked:1" ]
 }
 
+@test "an agy job alerts its root conversation, even from a subagent" {
+    env -u CLAUDE_CODE_SESSION_ID ANTIGRAVITY_ROOT_CONVERSATION_ID=conv-root ANTIGRAVITY_CONVERSATION_ID=conv-sub \
+        flock "$TMPD/locks/gpu0" sleep 300 3>&- &
+    pids+=($!)
+    while flock -n "$TMPD/locks/gpu0" true; do sleep 0.05; done
+    monitor
+    [ "$(kinds "$TMPD/run/alerts/conv-root.jsonl")" = "idle:0" ]
+    [ ! -e "$TMPD/run/alerts/conv-sub.jsonl" ]
+}
+
 @test "a job outside any session goes to the unowned log" {
     hold 0 ""
     monitor
@@ -118,6 +128,54 @@ for event in ("SessionStart", "PreToolUse"):
     (entry,) = s["hooks"][event]
     assert entry["hooks"][0]["asyncRewake"] is True, entry
 EOF
+}
+
+@test "agy hooks merge into hooks.json idempotently, keeping the rest" {
+    mkdir -p "$TMPD/gemini/config"
+    echo '{"mine": {"PreToolUse": [{"matcher": "run_command", "hooks": [{"command": "x"}]}]}}' >"$TMPD/gemini/config/hooks.json"
+    monitor
+    cp "$TMPD/gemini/config/hooks.json" "$TMPD/first.json"
+    monitor
+    cmp "$TMPD/first.json" "$TMPD/gemini/config/hooks.json"
+    python3 - "$TMPD/gemini/config/hooks.json" <<'EOF'
+import json, sys
+h = json.load(open(sys.argv[1]))
+assert set(h) == {"mine", "gpu-lock-monitor"}, h
+(entry,) = h["gpu-lock-monitor"]["PreInvocation"]
+assert entry["command"].endswith("gpu-lock-hook.sh agy"), entry
+EOF
+}
+
+@test "agy hooks are not installed where agy is not set up" {
+    monitor
+    [ ! -e "$TMPD/gemini" ]
+}
+
+@test "the agy hook injects each alert once, to the main agent only" {
+    env -u CLAUDE_CODE_SESSION_ID ANTIGRAVITY_ROOT_CONVERSATION_ID=conv-root flock "$TMPD/locks/gpu0" sleep 300 3>&- &
+    pids+=($!)
+    while flock -n "$TMPD/locks/gpu0" true; do sleep 0.05; done
+    monitor
+    run hook agy '{"conversationId": "conv-sub", "hookEventName": "PreInvocation"}'
+    [ "$output" = "{}" ]
+    run hook agy '{"conversationId": "conv-root", "hookEventName": "PreInvocation"}'
+    python3 -c 'import json, sys
+(step,) = json.loads(sys.argv[1])["injectSteps"]
+assert step["systemMessage"]["systemMessage"].startswith("gpu-lock-monitor: your job holds"), step' "$output"
+    run hook agy '{"conversationId": "conv-root"}'
+    [ "$output" = "{}" ]
+    run hook agy '{}'
+    [ "$output" = "{}" ]
+}
+
+@test "stale alerts are skipped without an empty delivery" {
+    mkdir -p "$TMPD/run/alerts"
+    echo '{"time": 0, "message": "old"}' >"$TMPD/run/alerts/sess-a.jsonl"
+    cp "$TMPD/run/alerts/sess-a.jsonl" "$TMPD/run/alerts/conv-a.jsonl"
+    run hook PostToolUse '{"session_id": "sess-a"}'
+    [ -z "$output" ]
+    run hook agy '{"conversationId": "conv-a"}'
+    [ "$output" = "{}" ]
 }
 
 @test "PostToolUse delivers each alert once, to the main agent only" {

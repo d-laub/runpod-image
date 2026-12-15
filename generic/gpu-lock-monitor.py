@@ -5,13 +5,14 @@ GPU arbitration on the pod is the flock on /root/.locks/gpuN (see CLAUDE.md
 "GPUs: locks only"). A held lock blocks every other agent from that card, so a
 job holding one while its card idles (CPU-bound phases, a data loader starving
 the GPU, a finished job whose wrapper still holds the lock) wastes the card for
-everyone. This daemon finds those jobs and tells the Claude Code session that
-started them.
+everyone. This daemon finds those jobs and tells the agent session (Claude Code
+or the Antigravity CLI, agy) that started them.
 
 Every GPU_MON_INTERVAL seconds it samples each card's utilization and maps each
 held gpuN lock to the process holding it. A Claude Code job inherits
-CLAUDE_CODE_SESSION_ID, so the holder's environment names the session that owns
-it, even when the job was reparented away from that session. Once a lock has
+CLAUDE_CODE_SESSION_ID and an agy job ANTIGRAVITY_ROOT_CONVERSATION_ID, so the
+holder's environment names the session that owns it, even when the job was
+reparented away from that session. Once a lock has
 been held for GPU_MON_GRACE seconds, its mean utilization over the last
 GPU_MON_WINDOW seconds is judged:
 
@@ -24,12 +25,16 @@ for GPU_MON_UNLOCKED_GRACE seconds.
 
 An alert is appended, one JSON line, to $GPU_MON_DIR/alerts/<session>.jsonl and
 repeated every GPU_MON_REPEAT seconds while the problem lasts. gpu-lock-hook.sh
-(installed next to this script) delivers it into that session: it wakes an
-idle agent through an asyncRewake hook, or adds it to the context of a working
-agent after its next tool call. The daemon merges those hooks into the Claude
-Code user settings, which reload live in running sessions, and re-merges them
-if something rewrites the file. Jobs without a session (started from a human's
-shell) go to alerts/_unowned.jsonl.
+(installed next to this script) delivers it into that session. In Claude Code
+it wakes an idle agent through an asyncRewake hook, or adds it to the context of
+a working agent after its next tool call. agy hooks are synchronous, so there
+it is injected as a system message before the agent's next model call: a
+working agent hears at once, an idle one when its user next writes. The daemon
+merges those hooks into the Claude Code user settings (which reload live in
+running sessions) and, when agy is set up (~/.gemini/config exists), into agy's
+user hooks.json (read when agy starts), and re-merges them if something
+rewrites either file. Jobs without a session (started from a human's shell) go
+to alerts/_unowned.jsonl.
 
 $GPU_MON_DIR/status.json holds the current per-card picture;
 `gpu-lock-monitor status` prints it as a table.
@@ -50,7 +55,8 @@ Settings (environment), defaults in brackets:
     GPU_MON_UNLOCKED_GRACE (120)          seconds before an unlocked use is flagged
 
 Test hooks: _GPU_MON_SMI (nvidia-smi command), _GPU_MON_CLAUDE_SETTINGS
-(settings file), _GPU_MON_TICKS (stop after this many samples).
+(settings file), _GPU_MON_AGY_HOOKS (agy hooks.json), _GPU_MON_TICKS (stop after
+this many samples).
 """
 
 import collections
@@ -74,6 +80,7 @@ REPEAT = float(env("GPU_MON_REPEAT", "1800"))
 UNLOCKED_GRACE = float(env("GPU_MON_UNLOCKED_GRACE", "120"))
 SMI = shlex.split(env("_GPU_MON_SMI", "nvidia-smi"))
 SETTINGS = env("_GPU_MON_CLAUDE_SETTINGS", os.path.expanduser("~/.claude/settings.json"))
+AGY_HOOKS = env("_GPU_MON_AGY_HOOKS", os.path.expanduser("~/.gemini/config/hooks.json"))
 TICKS = int(env("_GPU_MON_TICKS", "0"))
 HOOK = os.path.join(os.path.dirname(os.path.realpath(__file__)), "gpu-lock-hook.sh")
 SETTINGS_EVERY = 60  # seconds between checks that our hooks are still installed
@@ -115,7 +122,7 @@ def environ(pid):
     out = {}
     for item in raw.split(b"\0"):
         k, sep, v = item.partition(b"=")
-        if sep and k.startswith(b"CLAUDE"):
+        if sep and k.startswith((b"CLAUDE", b"ANTIGRAVITY")):
             out[k.decode()] = v.decode(errors="replace")
     return out
 
@@ -247,11 +254,18 @@ def held_locks():
 
 
 def owner(pids):
-    """(session id, job dir) from the first pid whose environment names a Claude Code session."""
+    """(session id, job dir) from the first pid whose environment names an agent session.
+
+    For agy the session is the root conversation, so a subagent's job is
+    reported to the main agent, as in Claude Code.
+    """
     for pid in pids:
         e = environ(pid)
         if e.get("CLAUDE_CODE_SESSION_ID"):
             return e["CLAUDE_CODE_SESSION_ID"], e.get("CLAUDE_JOB_DIR")
+        agy = e.get("ANTIGRAVITY_ROOT_CONVERSATION_ID") or e.get("ANTIGRAVITY_CONVERSATION_ID")
+        if agy:
+            return agy, None
     return None, None
 
 
@@ -284,7 +298,7 @@ def message(kind, gpu, pid, cmd, held_for, mean, span):
         return (f"gpu-lock-monitor: your process on GPU {gpu} ({job}) has used the card for "
                 f"{dur(held_for)} WITHOUT holding /root/.locks/gpu{gpu}. Other agents trust the lock "
                 f"alone and may start jobs on this card. Relaunch it under `flock /root/.locks/gpu{gpu} "
-                f"env CUDA_VISIBLE_DEVICES={gpu} ...` (CLAUDE.md \"GPUs: locks only\") and tell the user.")
+                f"env CUDA_VISIBLE_DEVICES={gpu} ...` and tell the user.")
     if kind == "idle":
         what = (f"your job holds /root/.locks/gpu{gpu} but nothing has run on GPU {gpu} for the last "
                 f"{dur(span)} (lock held {dur(held_for)}). Lock holder: {job}.")
@@ -295,9 +309,40 @@ def message(kind, gpu, pid, cmd, held_for, mean, span):
     return f"gpu-lock-monitor: {what} {ADVICE.format(pid=pid)}"
 
 
-# --- Claude Code hooks ---------------------------------------------------------
+# --- agent hooks ---------------------------------------------------------------
+
+def write_json(path, obj):
+    tmp = path + ".gpu-lock-monitor.tmp"
+    with open(tmp, "w") as f:
+        json.dump(obj, f, indent=2)
+    os.replace(tmp, path)
+
 
 def install_hooks():
+    install_claude_hooks()
+    install_agy_hooks()
+
+
+def install_agy_hooks():
+    """Add our named hook to agy's user hooks.json, if agy is set up on this pod."""
+    if not (os.path.isfile(HOOK) and os.path.isdir(os.path.dirname(AGY_HOOKS))):
+        return
+    try:
+        with open(AGY_HOOKS) as f:
+            hooks = json.load(f)
+    except FileNotFoundError:
+        hooks = {}
+    except (OSError, ValueError):
+        return  # half-written or hand-broken: don't make it worse
+    # PreInvocation runs before every model call: cheap when nothing is pending.
+    ours = {"PreInvocation": [{"type": "command", "command": f"bash {HOOK} agy", "timeout": 10}]}
+    if hooks.get("gpu-lock-monitor") != ours:
+        hooks["gpu-lock-monitor"] = ours
+        write_json(AGY_HOOKS, hooks)
+        log(f"agy hooks installed in {AGY_HOOKS}")
+
+
+def install_claude_hooks():
     """Merge our hooks into the user settings, leaving everything else alone."""
     if not os.path.isfile(HOOK):
         return
@@ -328,10 +373,7 @@ def install_hooks():
             hooks[event], changed = new, True
     if changed:
         os.makedirs(os.path.dirname(SETTINGS) or ".", exist_ok=True)
-        tmp = SETTINGS + ".gpu-lock-monitor.tmp"
-        with open(tmp, "w") as f:
-            json.dump(settings, f, indent=2)
-        os.replace(tmp, SETTINGS)
+        write_json(SETTINGS, settings)
         log(f"Claude Code hooks installed in {SETTINGS}")
 
 
