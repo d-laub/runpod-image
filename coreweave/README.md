@@ -92,8 +92,8 @@ because the limits are what do the killing:
   free space on `/workspace` (5% / 8%), and memory headroom (7% / 12%).
   Memory headroom excludes page cache, because the kernel can free that.
 - When a check trips, it SIGSTOPs running jobs (it doesn't kill them) and warns
-  every terminal. Shells, sshd, tmux, editor servers and Claude Code keep
-  running, and so do commands you start after the pause, so you can clean
+  every terminal. Shells, sshd, tmux/zellij/aoe, editor servers, Claude Code
+  and agy keep running, and so do commands you start after the pause, so you can clean
   up: delete files, or for memory, kill one of the paused jobs the warning
   names. Once the tripped resource recovers, the jobs continue. If it keeps
   falling while paused, the guard pauses again, catching any new jobs.
@@ -107,6 +107,12 @@ How you and agents hear about it:
   agent's command is running (or frozen) wakes the agent at once through an
   async `asyncRewake` hook. The hooks go in user settings because accounts
   with remote managed settings ignore `/etc/claude-code`.
+- **Antigravity CLI (`agy`) agents.** The same hook script is installed as the
+  `pod-guard` entry in `~/.gemini/config/hooks.json`. It injects the status as
+  a system message at session start and before each model call (so also after
+  each tool call), once per event per conversation, and again after a failed
+  tool call. agy hooks are synchronous, so unlike Claude Code nothing wakes an
+  agy agent while its command is frozen; it hears once the command returns.
 - **Terminals.** Only terminals sitting at a shell prompt get the message, so
   full-screen apps like Claude Code's TUI aren't drawn over.
 
