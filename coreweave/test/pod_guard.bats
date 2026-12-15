@@ -59,7 +59,7 @@ start_guard() {
     _POD_GUARD_STAT="$TMPD/stat" _POD_GUARD_PIDS="$TMPD/pids" \
         _POD_GUARD_CGROUP="$CG" POD_GUARD_DISKS="/:8:15" \
         POD_GUARD_STATUS="$TMPD/run/status" _POD_GUARD_CLAUDE_SETTINGS="$TMPD/claude/settings.json" \
-        POD_GUARD_INTERVAL=0.1 bash "$SCRIPT" >"$TMPD/log" 2>&1 3>&- &
+        _POD_GUARD_AGY_HOOKS="$TMPD/gemini/hooks.json" POD_GUARD_INTERVAL=0.1 bash "$SCRIPT" >"$TMPD/log" 2>&1 3>&- &
     GUARD=$!
     sleep 0.3
 }
@@ -136,19 +136,22 @@ wait_state() {
     [ "$st" = S ]
 }
 
-@test "spared comm (zellij) is never paused" {
+@test "spared comms (zellij, aoe, agy) are never paused" {
     mkdir "$TMPD/spared"
-    make_sleeper "$TMPD/spared/zellij"
-    "$TMPD/spared/zellij" 1000 >/dev/null 2>&1 3>&- &
-    z_pid=$!
-    echo "$z_pid" >>"$TMPD/pids"
+    pids=()
+    for c in zellij aoe agy; do
+        make_sleeper "$TMPD/spared/$c"
+        "$TMPD/spared/$c" 1000 >/dev/null 2>&1 3>&- &
+        pids+=($!)
+        echo "$!" >>"$TMPD/pids"
+    done
     v=$(spawn_victim)
     start_guard
     set_free 1
     wait_state "$v" T
-    st=$(state "$z_pid")
-    kill "$z_pid"
-    [ "$st" = S ]
+    st=$(for p in "${pids[@]}"; do state "$p"; done | tr -d '\n')
+    kill "${pids[@]}"
+    [ "$st" = SSS ]
 }
 
 @test "Claude Code binary (comm is its version) is never paused" {
@@ -354,5 +357,60 @@ assert s["theme"] == "dark"
 post = [h["command"] for e in s["hooks"]["PostToolUse"] for h in e["hooks"]]
 assert post[0] == "mine" and len(post) == 2 and post[1].endswith("claude-hook.sh PostToolUse"), post
 assert s["hooks"]["PreToolUse"][0]["hooks"][0]["asyncRewake"] is True
+EOF
+}
+
+# Run the hook for agy event $1 in conversation $2; $3 is extra JSON fields.
+agy_hook() {
+    echo "{\"conversationId\": \"$2\", \"hookEventName\": \"$1\"${3:+, $3}}" |
+        POD_GUARD_STATUS="$TMPD/run/status" bash "$HOOK" agy "$1"
+}
+
+injected() { python3 -c 'import json,sys; print(json.loads(sys.argv[1])["injectSteps"][0]["systemMessage"]["systemMessage"])' "$1"; }
+
+@test "agy hook: always prints a JSON object, {} without a status file" {
+    for e in SessionStart PreInvocation PostToolUse; do
+        run agy_hook "$e" c0
+        [ "$status" -eq 0 ]
+        [ "$output" = '{}' ]
+    done
+}
+
+@test "agy hook: injects each event once per conversation; a failed tool re-arms it" {
+    mkdir -p "$TMPD/run"
+    printf 'paused 100\nthe "message"\n' >"$TMPD/run/status"
+    run agy_hook PreInvocation c1
+    [ "$(injected "$output")" = 'the "message"' ]
+    run agy_hook PreInvocation c1
+    [ "$output" = '{}' ]
+    run agy_hook PostToolUse c1
+    [ "$output" = '{}' ]
+    run agy_hook PreInvocation c1 # succeeded: still shown already
+    [ "$output" = '{}' ]
+    run agy_hook PostToolUse c1 '"error": "exit status 1"'
+    [ "$output" = '{}' ]
+    run agy_hook PreInvocation c1
+    [ "$(injected "$output")" = 'the "message"' ]
+    run agy_hook SessionStart c2
+    [ "$(injected "$output")" = 'the "message"' ]
+    printf 'resumed 200\nover\n' >"$TMPD/run/status"
+    run agy_hook PreInvocation c1
+    [ "$(injected "$output")" = over ]
+}
+
+@test "startup installs the agy hooks next to existing ones, idempotently" {
+    mkdir -p "$TMPD/gemini"
+    echo '{"mine": {"PreToolUse": [{"matcher": "run_command", "hooks": [{"command": "x"}]}]}}' >"$TMPD/gemini/hooks.json"
+    start_guard
+    kill "$GUARD"
+    wait "$GUARD" 2>/dev/null || true
+    start_guard
+    python3 - "$TMPD/gemini/hooks.json" <<'EOF'
+import json, sys
+s = json.load(open(sys.argv[1]))
+assert set(s) == {"mine", "pod-guard"}, s
+g = s["pod-guard"]
+assert g["PreInvocation"][0]["command"].endswith("claude-hook.sh agy PreInvocation"), g
+assert g["PostToolUse"][0]["hooks"][0]["command"].endswith("claude-hook.sh agy PostToolUse"), g
 EOF
 }

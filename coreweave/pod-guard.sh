@@ -23,13 +23,15 @@
 # Agents and people are told through two channels. The status file
 # (POD_GUARD_STATUS, /run/pod-guard/status) holds the current pause or the
 # last resume; at startup the guard installs claude-hook.sh (next to this
-# script) into the Claude Code user settings, which feeds it into every
-# session on the pod and wakes agents whose commands the pause froze. Terminals sitting at a shell prompt also get a message; full-screen
-# apps (Claude Code's TUI, vim) are skipped so they aren't drawn over.
+# script) into the Claude Code and Antigravity CLI (agy) user settings, which
+# feeds it into every agent session on the pod and wakes Claude Code agents
+# whose commands the pause froze. Terminals sitting at a shell prompt also get
+# a message; full-screen apps (Claude Code's TUI, vim) are skipped so they
+# aren't drawn over.
 #
 # Spared, so you can still log in and clean up: PID 1, sshd, shells,
-# tmux/screen/zellij, editor remote servers, pagers/editors/monitors, and
-# Claude Code sessions, so agents can read the pause notice and act on it.
+# tmux/screen/zellij/aoe, editor remote servers, pagers/editors/monitors, and
+# Claude Code and agy sessions, so agents can read the pause notice and act on it.
 # Commands started after the pause (rm, dvc gc, kill) run normally; only if a
 # resource keeps falling by another STEP_PCT does the guard pause again, which
 # catches new writers (e.g. a shell loop launching more jobs).
@@ -51,6 +53,7 @@
 #   POD_GUARD_INTERVAL (0.5)  seconds between checks.
 #
 # Test hooks: _POD_GUARD_CLAUDE_SETTINGS (Claude Code settings file),
+# _POD_GUARD_AGY_HOOKS (agy hooks.json),
 # _POD_GUARD_STAT (file holding `stat -f -c '%a %b %d %c'` output,
 # used for every disk), _POD_GUARD_CGROUP (cgroup directory, default
 # /sys/fs/cgroup) and _POD_GUARD_PIDS (file listing the only PIDs that may be
@@ -67,9 +70,10 @@ nag_every=300     # seconds between terminal reminders while paused
 refresh_every=10  # seconds between status file refreshes while paused
 resumed_ttl=600   # seconds a "resumed" status stays up for agents to see
 claude_settings=${_POD_GUARD_CLAUDE_SETTINGS:-$HOME/.claude/settings.json}
+agy_hooks=${_POD_GUARD_AGY_HOOKS:-$HOME/.gemini/config/hooks.json}
 hook="$(cd "${BASH_SOURCE[0]%/*}" && pwd)/claude-hook.sh"
 
-spared_comm='^(bash|sh|dash|zsh|fish|sshd|sshd-session|tmux.*|screen|SCREEN|zellij|sleep|claude|less|vim|nvim|top|htop|btop|nvtop|watch)$'
+spared_comm='^(bash|sh|dash|zsh|fish|sshd|sshd-session|tmux.*|screen|SCREEN|zellij|aoe|sleep|claude|agy|less|vim|nvim|top|htop|btop|nvtop|watch)$'
 # Claude Code's native binary is named by its version (~/.local/share/claude/
 # versions/2.1.340), so its comm is "2.1.340", never "claude": match the path.
 spared_exe='/\.(vscode-server|cursor-server|zed_server)/|zed-remote-server|/claude/versions/'
@@ -128,38 +132,56 @@ setup_memcg() {
     fi
 }
 
-# Merged into the user settings, which reload live in running sessions.
-# (A managed-settings drop-in would be cleaner, but accounts with remote
-# managed settings skip local managed files.) Re-running replaces our entries,
-# leaving the rest of the file alone.
-install_claude_hooks() {
+# Merged into each agent's user settings, which reload live in running
+# sessions. (A Claude Code managed-settings drop-in would be cleaner, but
+# accounts with remote managed settings skip local managed files.) Re-running
+# replaces our entries, leaving the rest of each file alone.
+install_agent_hooks() {
     [[ -f $hook ]] || return
-    python3 - "$claude_settings" "bash $hook" <<'EOF' || return
+    python3 - "$claude_settings" "$agy_hooks" "bash $hook" <<'EOF' || return
 import json, os, sys
-path, h = sys.argv[1], sys.argv[2]
-try:
-    with open(path) as f:
-        settings = json.load(f)
-except FileNotFoundError:
-    settings = {}
-cmd = lambda event, **kw: {"hooks": [{"type": "command", "command": f"{h} {event}", **kw}]}
-ours = {
-    "SessionStart": cmd("SessionStart"),
-    "UserPromptSubmit": cmd("UserPromptSubmit"),
-    "PostToolUse": cmd("PostToolUse"),
-    "PostToolUseFailure": cmd("PostToolUseFailure"),
-    "PreToolUse": {"matcher": "Bash", **cmd("watch", **{"async": True, "asyncRewake": True})},
-}
-hooks = settings.setdefault("hooks", {})
-for event, entry in ours.items():
-    kept = [e for e in hooks.get(event, []) if not any("claude-hook.sh" in x.get("command", "") for x in e.get("hooks", []))]
-    hooks[event] = kept + [entry]
-os.makedirs(os.path.dirname(path), exist_ok=True)
-with open(path + ".pod-guard.tmp", "w") as f:
-    json.dump(settings, f, indent=2)
-os.replace(path + ".pod-guard.tmp", path)
+claude_path, agy_path, h = sys.argv[1:]
+
+def update(path, change):
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        data = {}
+    change(data)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".pod-guard.tmp", "w") as f:
+        json.dump(data, f, indent=2)
+    os.replace(path + ".pod-guard.tmp", path)
+
+def claude(settings):
+    cmd = lambda event, **kw: {"hooks": [{"type": "command", "command": f"{h} {event}", **kw}]}
+    ours = {
+        "SessionStart": cmd("SessionStart"),
+        "UserPromptSubmit": cmd("UserPromptSubmit"),
+        "PostToolUse": cmd("PostToolUse"),
+        "PostToolUseFailure": cmd("PostToolUseFailure"),
+        "PreToolUse": {"matcher": "Bash", **cmd("watch", **{"async": True, "asyncRewake": True})},
+    }
+    hooks = settings.setdefault("hooks", {})
+    for event, entry in ours.items():
+        kept = [e for e in hooks.get(event, []) if not any("claude-hook.sh" in x.get("command", "") for x in e.get("hooks", []))]
+        hooks[event] = kept + [entry]
+
+# agy: one named hook, replaced whole. Flat events take a list of handlers,
+# tool events take matcher groups.
+def agy(hooks):
+    cmd = lambda event: {"type": "command", "command": f"{h} agy {event}", "timeout": 10}
+    hooks["pod-guard"] = {
+        "SessionStart": [cmd("SessionStart")],
+        "PreInvocation": [cmd("PreInvocation")],
+        "PostToolUse": [{"matcher": "*", "hooks": [cmd("PostToolUse")]}],
+    }
+
+update(claude_path, claude)
+update(agy_path, agy)
 EOF
-    log "Claude Code hooks installed in $claude_settings"
+    log "agent hooks installed in $claude_settings and $agy_hooks"
 }
 
 declare -A stopped=() # pid -> start time, so a recycled PID is never resumed
@@ -277,7 +299,7 @@ trap on_exit EXIT
 trap exit INT TERM
 
 setup_memcg
-install_claude_hooks
+install_agent_hooks
 for i in "${!names[@]}"; do
     log "watching ${names[$i]}: pause below $((pause_bp[i] / 100))% free, resume at $((resume_bp[i] / 100))%"
 done
