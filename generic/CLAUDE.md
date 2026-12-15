@@ -35,7 +35,8 @@ Understand the filesystem model before you store anything.
   enough (data loader workers, batch size) that it isn't waiting on the host.
   `gpu-lock-monitor` checks every held lock: once one has been held 10 minutes,
   if its card averaged under 50% utilization over the last 10 (or had nothing
-  on it), it tells the session that launched the job, and wakes it if idle. It
+  on it), it tells the session that launched the job (Claude Code or agy), and
+  wakes it if idle (Claude Code only; agy hears at its next model call). It
   also flags any process using a card without its lock. Treat such an alert as
   a bug in how the job uses the GPU: diagnose, fix, and tell the user.
   `gpu-lock-monitor status` shows every card, its lock, utilization and owner.

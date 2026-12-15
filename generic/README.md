@@ -68,14 +68,21 @@ started them.
   10 minutes, it judges the last 10 minutes: **idle** (nothing on the card) or
   **underused** (mean utilization under 50%). It also flags a process that
   uses a card for 2 minutes without holding its lock (**unlocked**).
-- **Who hears.** Claude Code jobs inherit `CLAUDE_CODE_SESSION_ID`, so the
-  alert goes to the session that launched the job, even if the job was
-  reparented. The daemon merges `gpu-lock-hook.sh` into
-  `/root/.claude/settings.json` (and re-merges it if the file is rewritten):
-  an async `asyncRewake` watcher wakes an idle agent, and a `PostToolUse` hook
-  adds the alert to a working agent's context. Each alert reaches the main
-  agent once and repeats every 30 minutes while the problem lasts. Jobs
-  started outside Claude Code are logged to `alerts/_unowned.jsonl`.
+- **Who hears.** Claude Code jobs inherit `CLAUDE_CODE_SESSION_ID` and
+  Antigravity CLI (`agy`) jobs `ANTIGRAVITY_ROOT_CONVERSATION_ID`, so the alert
+  goes to the session that launched the job, even if the job was reparented
+  or launched by a subagent. Each alert reaches the main agent once and
+  repeats every 30 minutes while the problem lasts. Jobs started outside an
+  agent are logged to `alerts/_unowned.jsonl`. The daemon merges
+  `gpu-lock-hook.sh` into each agent's user config and re-merges it if the
+  file is rewritten:
+  - **Claude Code** (`/root/.claude/settings.json`, reloaded live): an async
+    `asyncRewake` watcher wakes an idle agent, and a `PostToolUse` hook adds
+    the alert to a working agent's context.
+  - **agy** (`/root/.gemini/config/hooks.json`, only if `/root/.gemini/config`
+    exists; agy reads it at startup): a `PreInvocation` hook injects the
+    alert as a system message before the next model call. agy hooks are
+    synchronous, so an idle agy agent hears when its user next writes.
 - **See it.** `gpu-lock-monitor status` prints every card: utilization now
   and averaged, lock state, how long held, owning session, and job.
 - **Tune.** `GPU_MON_THRESH` (50), `GPU_MON_WINDOW` (600 s), `GPU_MON_GRACE`
