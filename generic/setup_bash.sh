@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build-time shell + tooling setup for the RunPod image.
 #
-# Thin wrapper around https://github.com/d-laub/dlaub-togo/blob/main/setup_bash.sh —
+# Thin wrapper around https://github.com/d-laub/dlaub-togo/blob/main/setup_tty.sh —
 # clones upstream, strips the hardcoded git identity (set at runtime from
 # RunPod secrets in extend-bashrc.sh), and runs it from within the cloned dir.
 #
@@ -27,12 +27,17 @@ git -C "${dlaub_togo_dir}" checkout -q FETCH_HEAD
 cd "${dlaub_togo_dir}"
 echo "dlaub-togo: installing ${dlaub_togo_ref} -> $(git rev-parse HEAD)"
 
+# Upstream renamed setup_bash.sh -> setup_tty.sh; accept either so a pinned
+# older DLAUB_TOGO_REF still builds.
+if [[ -f setup_tty.sh ]]; then setup_script=setup_tty.sh; else setup_script=setup_bash.sh; fi
+export setup_script
+
 # RunPod overlay: strip the two hardcoded `git config --global user.{email,name}`
 # lines. Identity is set at pod-start from RunPod template secrets. Fail loudly
 # if the lines aren't where we expect — silent no-op would ship the wrong identity.
 python3 - <<'PY'
-import pathlib, re
-p = pathlib.Path("setup_bash.sh")
+import os, pathlib, re
+p = pathlib.Path(os.environ["setup_script"])
 s = p.read_text()
 new, n = re.subn(r'^git config --global user\.(email|name) .*\n', '', s, flags=re.M)
 assert n == 2, f"expected 2 git-identity lines to strip, found {n} — upstream dlaub-togo changed shape"
@@ -40,7 +45,7 @@ assert n == 2, f"expected 2 git-identity lines to strip, found {n} — upstream 
 # Skills from private repos can't be cloned here (no credentials) and must not
 # be baked into the public image. Defer them to pod start, where
 # extend-bashrc.sh installs them with the GITHUB_TOKEN RunPod secret.
-import os, subprocess
+import subprocess
 def is_public(repo: str) -> bool:
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
     r = subprocess.run(["git", "ls-remote", f"https://github.com/{repo}.git", "HEAD"],
@@ -57,7 +62,7 @@ out.write_text("set -uo pipefail\n" + "".join(f"{l}\n" for l in deferred))
 p.write_text(new)
 PY
 
-bash setup_bash.sh
+bash "${setup_script}"
 
 # --- Image-size cleanup (runs in the same Docker layer as the install above) ---
 # Drops ~1.3 GB of non-runtime bulk so it never ships in the image. Verified
