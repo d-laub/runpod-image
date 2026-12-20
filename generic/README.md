@@ -78,7 +78,10 @@ started them.
   the last 10 minutes: **idle** (nothing on the card) or **underused** (mean
   utilization under 50%). It also flags a process that uses a card for 2
   minutes with no job holding it, or from another job's allocation
-  (**outside-slurm**).
+  (**outside-slurm**). While Slurm is unavailable (`scontrol` missing, failing
+  or timing out), it raises no outside-slurm alerts and keeps the job
+  allocations it already knows; `gpu-lock-monitor status` then shows "Slurm
+  unavailable".
 - **Who hears.** Claude Code jobs inherit `CLAUDE_CODE_SESSION_ID` and
   Antigravity CLI (`agy`) jobs `ANTIGRAVITY_ROOT_CONVERSATION_ID`, so the alert
   goes to the session that launched the job, even if the job was reparented

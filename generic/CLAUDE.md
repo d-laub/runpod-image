@@ -50,7 +50,9 @@ Understand the filesystem model before you store anything.
   (Claude Code only; agy hears at its next model call). Its alerts are `idle`,
   `underused`, and `outside-slurm` (a process using a GPU that no job holds, or
   that belongs to another job's allocation). Treat an alert as a bug in how the
-  job uses the GPU: diagnose, fix, and tell the user. `gpu-lock-monitor status`
+  job uses the GPU: diagnose, fix, and tell the user. While Slurm is unavailable
+  the monitor raises no `outside-slurm` alerts, and `gpu-lock-monitor status`
+  says "Slurm unavailable". `gpu-lock-monitor status`
   shows every card, the job holding it, utilization and how long it has been
   allocated.
 
