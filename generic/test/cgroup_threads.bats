@@ -5,16 +5,22 @@
 #   - cgroup path overrides passed via env vars (_CGROUP_V2_CPU_MAX etc.)
 #   - a no-op taskset binary injected at the front of PATH
 
-SCRIPT="$(cd "$(dirname "$BATS_TEST_FILENAME")/.." && pwd)/cgroup-threads.sh"
+GENERIC="$(cd "$(dirname "$BATS_TEST_FILENAME")/.." && pwd)"
+SCRIPT="$GENERIC/cgroup-threads.sh"
+# Library path and PID 1 status are overridden so tests don't need the image.
+export _CPU_LAYOUT="$GENERIC/cpu-layout.sh"
 
 setup() {
     TMPD="$(mktemp -d)"
     mkdir -p "$TMPD/bin" "$TMPD/v2" "$TMPD/v1/cpu"
     # No-op taskset so the script doesn't try to set affinity on the test PID
-    printf '#!/bin/sh\nexit 0\n' > "$TMPD/bin/taskset"
+    printf '#!/bin/sh\necho "$@" >> "%s/taskset.log"\nexit 0\n' "$TMPD" > "$TMPD/bin/taskset"
     chmod +x "$TMPD/bin/taskset"
     export _SAVED_PATH="$PATH"
     export PATH="$TMPD/bin:$PATH"
+    # Default layout: 64 allowed cores 0-63
+    printf 'Cpus_allowed_list:\t0-63\n' > "$TMPD/status"
+    export _CPU_STATUS="$TMPD/status"
 }
 
 teardown() {
@@ -27,6 +33,7 @@ teardown() {
 # Usage: _run v2_cpu_max_file v1_quota_file v1_period_file
 _run() {
     env -i \
+        _CPU_LAYOUT="$_CPU_LAYOUT" _CPU_STATUS="$_CPU_STATUS" \
         PATH="$PATH" \
         HOME="$HOME" \
         _CGROUP_V2_CPU_MAX="$1" \
@@ -71,16 +78,16 @@ _run() {
     [ "$result" = "2" ]
 }
 
-@test "cgroup v1: quota=-1 falls through to nproc" {
+@test "cgroup v1: quota=-1 falls through to shell-core count" {
     echo "-1" > "$TMPD/v1/cpu/quota"
     echo "100000" > "$TMPD/v1/cpu/period"
-    expected="$(nproc)"
+    expected=8
     result=$(_run /nonexistent "$TMPD/v1/cpu/quota" "$TMPD/v1/cpu/period")
     [ "$result" = "$expected" ]
 }
 
-@test "no cgroup files: nproc fallback" {
-    expected="$(nproc)"
+@test "no cgroup files: shell-core count" {
+    expected=8
     result=$(_run /nonexistent /nonexistent /nonexistent)
     [ "$result" = "$expected" ]
 }
@@ -96,6 +103,7 @@ _run() {
     echo "400000 100000" > "$TMPD/v2/cpu.max"
     result=$(
         env -i \
+        _CPU_LAYOUT="$_CPU_LAYOUT" _CPU_STATUS="$_CPU_STATUS" \
             PATH="$PATH" \
             HOME="$HOME" \
             _CGROUP_V2_CPU_MAX="$TMPD/v2/cpu.max" \
@@ -111,10 +119,10 @@ _run() {
     [ "$result" = "999" ]
 }
 
-@test "cgroup v1: missing period file falls through to nproc" {
+@test "cgroup v1: missing period file falls through to shell-core count" {
     echo "200000" > "$TMPD/v1/cpu/quota"
     # period file deliberately absent
-    expected="$(nproc)"
+    expected=8
     result=$(_run /nonexistent "$TMPD/v1/cpu/quota" /nonexistent)
     [ "$result" = "$expected" ]
 }
@@ -123,6 +131,7 @@ _run() {
     echo "400000 100000" > "$TMPD/v2/cpu.max"
     result=$(
         env -i \
+        _CPU_LAYOUT="$_CPU_LAYOUT" _CPU_STATUS="$_CPU_STATUS" \
             PATH="$PATH" \
             HOME="$HOME" \
             _CGROUP_V2_CPU_MAX="$TMPD/v2/cpu.max" \
@@ -137,4 +146,30 @@ _run() {
             "
     )
     [ "$result" = "4 4 4 4 4 4 4 4 4 4 4 4" ]
+}
+
+# Dev pod layout: no quota, sparse cpuset -> shell cores 1-8.
+_devpod() {
+    echo "max 100000" > "$TMPD/v2/cpu.max"
+    printf 'Cpus_allowed_list:\t1-28,32-63,65-92,96-127\n' > "$TMPD/status"
+    env -i PATH="$PATH" HOME="$HOME" \
+        _CPU_LAYOUT="$_CPU_LAYOUT" _CPU_STATUS="$TMPD/status" \
+        _CGROUP_V2_CPU_MAX="$TMPD/v2/cpu.max" \
+        _CGROUP_V1_QUOTA=/nonexistent _CGROUP_V1_PERIOD=/nonexistent \
+        "$@" \
+        bash --norc --noprofile -c "$SNIPPET"
+}
+
+@test "dev pod: shell pinned to 1-8, 8 threads, GPUs hidden" {
+    SNIPPET="source '$SCRIPT'; printf '%s|%s|%s' \"\$OMP_NUM_THREADS\" \"\${CUDA_VISIBLE_DEVICES-unset}\" \"\$(export -p | grep -c 'CUDA_VISIBLE_DEVICES=\"\"')\""
+    result=$(_devpod)
+    [ "$result" = "8||1" ]
+    grep -qx -- "-cp 1-8 [0-9]*" "$TMPD/taskset.log"
+}
+
+@test "inside a Slurm job: affinity, threads and GPUs are left alone" {
+    SNIPPET="source '$SCRIPT'; printf '%s|%s' \"\$OMP_NUM_THREADS\" \"\$CUDA_VISIBLE_DEVICES\""
+    result=$(_devpod SLURM_JOB_ID=5 CUDA_VISIBLE_DEVICES=3 OMP_NUM_THREADS=16)
+    [ "$result" = "16|3" ]
+    [ ! -e "$TMPD/taskset.log" ]
 }

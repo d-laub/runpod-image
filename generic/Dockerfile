@@ -37,6 +37,7 @@ RUN DLAUB_TOGO_REF="${DLAUB_TOGO_REF}" bash /tmp/setup_bash.sh \
 
 # Sets CPU affinity + thread-count env vars from CFS quota on every login shell
 # and job runner entry point that uses bash -l / bash --login.
+COPY cpu-layout.sh /usr/local/lib/cpu-layout.sh
 COPY cgroup-threads.sh /etc/profile.d/cgroup-threads.sh
 
 # Kills shells/zellij clients left by disconnected `kubectl exec` sessions;
