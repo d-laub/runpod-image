@@ -217,6 +217,24 @@ wait_state() {
     [ "$st" = SSS ]
 }
 
+@test "Slurm daemons are never paused, jobs are" {
+    mkdir "$TMPD/spared"
+    pids=()
+    for c in slurmctld slurmd slurmstepd munged; do
+        make_sleeper "$TMPD/spared/$c"
+        "$TMPD/spared/$c" 1000 >/dev/null 2>&1 3>&- &
+        pids+=($!)
+        echo "$!" >>"$TMPD/pids"
+    done
+    v=$(spawn_victim)
+    start_guard
+    set_free 6
+    wait_state "$v" T
+    st=$(for p in "${pids[@]}"; do state "$p"; done | tr -d '\n')
+    kill "${pids[@]}"
+    [ "$st" = SSSS ]
+}
+
 @test "Claude Code binary (comm is its version) is never paused" {
     # The native install runs ~/.local/share/claude/versions/<version>, so comm
     # is e.g. "2.1.340". A copy of bash under that path has the same comm and exe.

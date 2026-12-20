@@ -7,7 +7,8 @@ The base `d-laub/runpod-image:latest` / `:gpu` / `:cpu`. Includes:
 - Rust toolchain (`cargo`, `cargo-binstall`, `cargo-update`)
 - Claude Code + RTK + superpowers plugin + tilth + marimo + RunPod / SeqPro / genoray / GenVarLoader skills
 - `HOME=/root` on the container filesystem — **ephemeral**, wiped on pod stop/redeploy. No network-volume persistence: code is git-tracked and pushed to GitHub, caches are baked into the image, and only large data (project images) lives on a volume via an explicit symlink. See `/root/.claude/CLAUDE.md` (shipped in the image) for the pattern.
-- `gpu-lock-monitor`: watches the `/root/.locks/gpuN` flocks that arbitrate GPUs and tells the Claude Code session owning a job when its lock sits on an idle or underused card (see below)
+- Single-node Slurm (`slurmctld`, `slurmd`, munge), started at boot from `/pre_start.sh` by `/usr/local/bin/slurm-boot`. The config is generated from the pod's real cpuset and GPUs. It arbitrates CPUs and GPUs for agents (see `CLAUDE.md`, "Compute: Slurm only")
+- `gpu-lock-monitor`: watches the GPUs that Slurm jobs hold and tells the agent session owning a job when its GPU sits idle or underused, or is used outside Slurm (see below)
 - `persist-claude-logs`: at boot (`/pre_start.sh`), if a volume is mounted at `/workspace`, moves Claude chat logs (`~/.claude/projects`: transcripts + auto-memory; `~/.claude/history.jsonl`) to `/workspace/claude/` and symlinks them back, so `claude --resume` works across restarts. No volume → no-op
 - Runtime config of rclone / aws (both `r2-scratch` and default profiles) / wandb / git identity from RunPod template secrets (re-wired into `/root` on every boot)
 
@@ -51,11 +52,20 @@ Reference the image in a RunPod template:
 No network volume is needed — `HOME=/root` is ephemeral by design. Push code to
 GitHub before stopping a pod; nothing on disk survives a stop/redeploy.
 
-## GPU lock monitor
+## Slurm and the GPU lock monitor
 
-Agents claim a card with `flock /root/.locks/gpuN` (see `CLAUDE.md`, "GPUs:
-locks only"). A held lock blocks the card for everyone, so a job that holds
-one while the card idles wastes it. `gpu-lock-monitor`
+Agents run heavy work through Slurm (see `CLAUDE.md`, "Compute: Slurm only").
+Slurm starts at boot and is configured from the real cpuset and GPUs.
+
+- **Shell cores.** On a pod with 32 or more usable cores, interactive shells
+  (and the agents started from them) are pinned to the first 8 usable cores
+  and have `CUDA_VISIBLE_DEVICES=""`. Slurm jobs get the remaining cores and
+  all the GPUs. Smaller pods have no split.
+- **Jobs.** A job gets 1 core without `-c`, and GPUs only with `--gres=gpu:K`.
+  Thread-count variables (`OMP_NUM_THREADS` and similar) are set to the job's
+  core count. Jobs that don't fit wait in the queue.
+
+A GPU held by a job that leaves it idle wastes it. `gpu-lock-monitor`
 (`/opt/gpu-lock-monitor/`) finds those jobs and tells the session that
 started them.
 
@@ -63,11 +73,12 @@ started them.
   launches the daemon unless it already runs (one per pod, held by a flock on
   `/run/gpu-lock-monitor/monitor.lock`). Log: `/run/gpu-lock-monitor/monitor.log`.
 - **What it checks.** Every 5 s it samples each card's utilization and maps
-  each held lock to its holder. `/proc/locks` hides locks taken from other pid
-  namespaces, so it falls back to the holders' fds. Once a lock has been held
-  10 minutes, it judges the last 10 minutes: **idle** (nothing on the card) or
-  **underused** (mean utilization under 50%). It also flags a process that
-  uses a card for 2 minutes without holding its lock (**unlocked**).
+  each card to the Slurm job that has it allocated, and that job to its
+  processes. Once a GPU has been allocated to a job for 10 minutes, it judges
+  the last 10 minutes: **idle** (nothing on the card) or **underused** (mean
+  utilization under 50%). It also flags a process that uses a card for 2
+  minutes with no job holding it, or from another job's allocation
+  (**outside-slurm**).
 - **Who hears.** Claude Code jobs inherit `CLAUDE_CODE_SESSION_ID` and
   Antigravity CLI (`agy`) jobs `ANTIGRAVITY_ROOT_CONVERSATION_ID`, so the alert
   goes to the session that launched the job, even if the job was reparented
@@ -84,7 +95,8 @@ started them.
     alert as a system message before the next model call. agy hooks are
     synchronous, so an idle agy agent hears when its user next writes.
 - **See it.** `gpu-lock-monitor status` prints every card: utilization now
-  and averaged, lock state, how long held, owning session, and job.
+  and averaged, the job holding it, how long it has been allocated, owning
+  session, and command. `squeue` and `sinfo` show the Slurm side.
 - **Tune.** `GPU_MON_THRESH` (50), `GPU_MON_WINDOW` (600 s), `GPU_MON_GRACE`
   (600 s), `GPU_MON_REPEAT` (1800 s), `GPU_MON_INTERVAL` (5 s),
   `GPU_MON_UNLOCKED_GRACE` (120 s), set in the daemon's environment.
