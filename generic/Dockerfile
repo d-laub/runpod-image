@@ -27,6 +27,7 @@ RUN apt-get update \
         munge \
         rsync \
         slurm-wlm \
+    && rm -f /etc/munge/munge.key \
     && rm -rf /var/lib/apt/lists/*
 
 # Build-time: install dlaub-togo shell + pixi globals + Claude tooling into
@@ -48,7 +49,8 @@ COPY reap-stale-exec.sh /usr/local/bin/reap-stale-exec
 RUN chmod 0755 /usr/local/bin/reap-stale-exec
 
 # Single-node Slurm, started at boot by pre_start.sh. The prolog sets thread
-# counts to each job's CPU count.
+# counts to each job's CPU count. The munge key is generated per pod at boot
+# (the apt package's key would be shared by every pod from this image).
 COPY slurm-boot.sh /usr/local/bin/slurm-boot
 COPY slurm-task-prolog.sh /usr/local/lib/slurm-task-prolog.sh
 RUN chmod 0755 /usr/local/bin/slurm-boot /usr/local/lib/slurm-task-prolog.sh

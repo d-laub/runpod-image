@@ -21,7 +21,11 @@
 # cannot starve Slurm jobs. Below that there is too little to split and both
 # lists are all usable cores.
 #
-# Test overrides: _CPU_STATUS, _CGROUP_V2_CPU_MAX, _CGROUP_V1_QUOTA,
+# PID 1's mask is pinned to the shell cores after boot (pre_start.sh), so
+# pre_start.sh first snapshots the original list to /run/cpu-allowed-list; that
+# snapshot wins when present and non-empty.
+#
+# Test overrides: _CPU_SNAPSHOT, _CPU_STATUS, _CGROUP_V2_CPU_MAX, _CGROUP_V1_QUOTA,
 # _CGROUP_V1_PERIOD.
 
 CPU_SHELL_CORES=8
@@ -92,7 +96,9 @@ _cpu_compress() {
 cpu_usable_cores() {
     local status="${_CPU_STATUS:-/proc/1/status}"
     local allowed n
-    allowed=$(sed -n 's/^Cpus_allowed_list:[[:space:]]*//p' "$status")
+    local snapshot="${_CPU_SNAPSHOT:-/run/cpu-allowed-list}"
+    [[ -s $snapshot ]] && allowed=$(< "$snapshot")
+    [[ -n ${allowed:-} ]] || allowed=$(sed -n 's/^Cpus_allowed_list:[[:space:]]*//p' "$status")
     [[ -n $allowed ]] || allowed="0-$(( $(nproc --all) - 1 ))"
 
     local ids

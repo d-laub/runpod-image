@@ -18,6 +18,9 @@ if [[ -z $n ]]; then
 fi
 (( n >= 1 )) || n=1
 
+# CUDA's default order is fastest-first; match nvidia-smi's index order, which
+# gres.conf and CUDA_VISIBLE_DEVICES from Slurm follow.
+echo "export CUDA_DEVICE_ORDER=PCI_BUS_ID"
 for v in "${CPU_THREAD_VARS[@]}"; do
     echo "export $v=$n"
 done

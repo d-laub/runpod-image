@@ -5,6 +5,7 @@ DIR="$(cd "$(dirname "$BATS_TEST_FILENAME")/.." && pwd)"
 setup() {
     TMPD="$(mktemp -d)"
     mkdir -p "$TMPD/bin"
+    printf 'MemTotal:       1048576 kB\n' > "$TMPD/meminfo"
 }
 
 teardown() {
@@ -36,14 +37,16 @@ _render() {
         _CPU_LAYOUT_LIB="$DIR/cpu-layout.sh" \
         _CPU_STATUS="$TMPD/status" _CGROUP_V2_CPU_MAX="$TMPD/cpu.max" \
         _CGROUP_V1_QUOTA=/nonexistent _CGROUP_V1_PERIOD=/nonexistent \
-        _SLURM_SMI="${3:-$TMPD/bin/missing}" \
+        _SLURM_SMI="${3:-$TMPD/bin/missing}" _CPU_SNAPSHOT=/nonexistent \
+        _MEMINFO="$TMPD/meminfo" _MEM_CGROUP_V2="${MEM_V2:-/nonexistent}" \
+        _MEM_CGROUP_V1=/nonexistent _SLURM_BOOT_LOG="$TMPD/log" \
         bash "$DIR/slurm-boot.sh" render "$TMPD/out"
 }
 
 @test "dev pod layout with 8 GPUs" {
     _stub_smi 0 1 2 3 4 5 6 7
     _render "max 100000" "1-28,32-63,65-92,96-127" "$TMPD/bin/nvidia-smi"
-    grep -qx 'NodeName=.* CPUs=128 CpuSpecList=0-8,29-31,64,93-95 Gres=gpu:8 State=UNKNOWN' "$TMPD/out/slurm.conf"
+    grep -qx 'NodeName=.* CPUs=128 RealMemory=1024 CpuSpecList=0-8,29-31,64,93-95 Gres=gpu:8 State=UNKNOWN' "$TMPD/out/slurm.conf"
     grep -qx 'GresTypes=gpu' "$TMPD/out/slurm.conf"
     grep -qx 'TaskProlog=/usr/local/lib/slurm-task-prolog.sh' "$TMPD/out/slurm.conf"
     grep -qx 'TaskPlugin=task/affinity' "$TMPD/out/slurm.conf"
@@ -66,21 +69,96 @@ _render() {
 
 @test "8-core quota on 64-core host: no spec cores" {
     _render "800000 100000" "0-63"
-    grep -qx 'NodeName=.* CPUs=8 State=UNKNOWN' "$TMPD/out/slurm.conf"
+    grep -qx 'NodeName=.* CPUs=8 RealMemory=1024 State=UNKNOWN' "$TMPD/out/slurm.conf"
     ! grep -q CpuSpecList "$TMPD/out/slurm.conf"
 }
 
 @test "sparse cpuset below split threshold: spec = ids outside the cpuset" {
     _render "max 100000" "1-3,5-7,9-12"
-    grep -qx 'NodeName=.* CPUs=13 CpuSpecList=0,4,8 State=UNKNOWN' "$TMPD/out/slurm.conf"
+    grep -qx 'NodeName=.* CPUs=13 RealMemory=1024 CpuSpecList=0,4,8 State=UNKNOWN' "$TMPD/out/slurm.conf"
 }
 
-@test "start with slurmctld missing exits 0 and logs it" {
-    if pgrep -x slurmctld >/dev/null 2>&1; then skip "real slurmctld running"; fi
-    run env -i PATH="/usr/bin:/bin" _SLURM_BOOT_LOG="$TMPD/log" \
-        _CPU_LAYOUT_LIB="$DIR/cpu-layout.sh" bash "$DIR/slurm-boot.sh" start
+# Hermetic `start`: every root is redirected into $TMPD and every external
+# command is a stub that records its name in $TMPD/calls.
+_start_env() {
+    echo "max 100000" > "$TMPD/cpu.max"
+    printf 'Name:\tinit\nCpus_allowed_list:\t0-15\n' > "$TMPD/status"
+    mkdir -p "$TMPD/stub"
+    local c
+    for c in pkill munged slurmctld slurmd su chown; do
+        printf '#!/bin/sh\necho %s >> "%s/calls"\n' "$c" "$TMPD" > "$TMPD/stub/$c"
+    done
+    printf '#!/bin/sh\nexit 1\n' > "$TMPD/stub/pgrep"
+    printf '#!/bin/sh\necho "${STUB_SINFO-idle}"\n' > "$TMPD/stub/sinfo"
+    printf '#!/bin/sh\necho "${STUB_PING-Slurmctld(primary) at x is DOWN}"\n' > "$TMPD/stub/scontrol"
+    chmod +x "$TMPD"/stub/*
+}
+
+_start() {
+    env -i PATH="$TMPD/stub:/usr/bin:/bin" HOME="$HOME" "$@" \
+        _CPU_LAYOUT_LIB="$DIR/cpu-layout.sh" _CPU_SNAPSHOT=/nonexistent \
+        _CPU_STATUS="$TMPD/status" _CGROUP_V2_CPU_MAX="$TMPD/cpu.max" \
+        _CGROUP_V1_QUOTA=/nonexistent _CGROUP_V1_PERIOD=/nonexistent \
+        _MEMINFO="$TMPD/meminfo" _MEM_CGROUP_V2=/nonexistent _MEM_CGROUP_V1=/nonexistent \
+        _SLURM_BOOT_LOG="$TMPD/log" _SLURM_ETC="$TMPD/etc" _SLURM_SPOOL="$TMPD/spool" \
+        _SLURM_RUN="$TMPD/run" _SLURM_MUNGE_DIR="$TMPD/munge" \
+        bash "$DIR/slurm-boot.sh" start
+}
+
+@test "start (stubbed): renders config, starts daemons in order, fresh munge key, status ok" {
+    _start_env
+    mkdir -p "$TMPD/munge"; echo oldkey > "$TMPD/munge/munge.key"
+    SECONDS=0
+    run _start
+    [ "$status" -eq 0 ]
+    [ "$SECONDS" -lt 3 ]
+    grep -q 'CPUs=16' "$TMPD/etc/slurm.conf"
+    [ "$(wc -c < "$TMPD/munge/munge.key")" -eq 1024 ]
+    [ "$(cat "$TMPD/run/boot-status")" = ok ]
+    [ "$(grep -v pkill "$TMPD/calls" | grep -E 'su|slurmctld|slurmd' | tr '\n' ' ')" = "su slurmctld slurmd " ]
+}
+
+@test "start (stubbed): slurmctld missing exits 0, logs it, status failed" {
+    _start_env
+    rm "$TMPD/stub/slurmctld"
+    run _start STUB_SINFO=down
     [ "$status" -eq 0 ]
     grep -q slurmctld "$TMPD/log"
+    grep -q '^failed: slurmctld' "$TMPD/run/boot-status"
+}
+
+@test "start (stubbed): already up is a no-op" {
+    _start_env
+    printf '#!/bin/sh\nexit 0\n' > "$TMPD/stub/pgrep"
+    run _start STUB_PING="Slurmctld(primary) at x is UP"
+    [ "$status" -eq 0 ]
+    grep -q 'already up' "$TMPD/log"
+    [ ! -e "$TMPD/calls" ]
+    [ ! -e "$TMPD/etc/slurm.conf" ]
+}
+
+@test "start (stubbed): no job cores is skipped" {
+    _start_env
+    run env -i PATH="$TMPD/stub:/usr/bin:/bin" _CPU_LAYOUT_LIB=/nonexistent \
+        _SLURM_BOOT_LOG="$TMPD/log" _SLURM_RUN="$TMPD/run" bash "$DIR/slurm-boot.sh" start
+    [ "$status" -eq 0 ]
+    [ "$(cat "$TMPD/run/boot-status")" = "skipped: cannot source cpu-layout.sh" ]
+}
+
+@test "RealMemory is min(cgroup limit, MemTotal)" {
+    echo 536870912 > "$TMPD/memmax"
+    MEM_V2="$TMPD/memmax" _render "max 100000" "0-15"
+    grep -q 'RealMemory=512' "$TMPD/out/slurm.conf"
+    echo max > "$TMPD/memmax"
+    MEM_V2="$TMPD/memmax" _render "max 100000" "0-15"
+    grep -q 'RealMemory=1024' "$TMPD/out/slurm.conf"
+}
+
+@test "warns when fewer GPU minors parse than nvidia-smi -L lists" {
+    printf '#!/bin/sh\n[ "$1" = -L ] && { echo "GPU 0: x"; echo "GPU 1: x"; exit 0; }\necho "    Minor Number : 0"\n' > "$TMPD/bin/nvidia-smi"
+    chmod +x "$TMPD/bin/nvidia-smi"
+    _render "max 100000" "0-15" "$TMPD/bin/nvidia-smi"
+    grep -q 'warning: parsed 1 GPU minors' "$TMPD/log"
 }
 
 _prolog() {
@@ -93,9 +171,10 @@ _prolog() {
 @test "prolog uses SLURM_CPUS_PER_TASK, one export per thread var" {
     run _prolog "3-4" SLURM_CPUS_PER_TASK=16
     [ "$status" -eq 0 ]
-    [ "${lines[0]}" = "export OMP_NUM_THREADS=16" ]
-    [ "${#lines[@]}" -eq 12 ]
-    [ -z "$(printf '%s\n' "${lines[@]}" | grep -v '^export [A-Z_]*=16$')" ]
+    [ "${lines[1]}" = "export OMP_NUM_THREADS=16" ]
+    [ "${#lines[@]}" -eq 13 ]
+    [ "${lines[0]}" = "export CUDA_DEVICE_ORDER=PCI_BUS_ID" ]
+    [ -z "$(printf '%s\n' "${lines[@]:1}" | grep -v '^export [A-Z_]*=16$')" ]
 }
 
 @test "prolog overrides thread vars inherited from the submitting shell" {
@@ -106,5 +185,5 @@ _prolog() {
 
 @test "prolog without SLURM_CPUS_PER_TASK counts its own affinity" {
     run _prolog "3,5-7"
-    [ "${lines[0]}" = "export OMP_NUM_THREADS=4" ]
+    [ "${lines[1]}" = "export OMP_NUM_THREADS=4" ]
 }

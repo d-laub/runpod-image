@@ -12,12 +12,32 @@
 # Slurm then never allocates them. Measured in docs/superpowers/plans/
 # 2026-12-20-slurm-spike-result.md.
 #
-# Test overrides: _CPU_LAYOUT_LIB, _SLURM_SMI, _SLURM_BOOT_LOG, plus cpu-layout.sh's own.
+# Test overrides: _CPU_LAYOUT_LIB, _SLURM_SMI, _SLURM_BOOT_LOG, _SLURM_ETC,
+# _SLURM_SPOOL, _SLURM_RUN, _SLURM_MUNGE_DIR, _MEM_CGROUP_V2, _MEM_CGROUP_V1,
+# _MEMINFO, plus cpu-layout.sh's own.
 
-source "${_CPU_LAYOUT_LIB:-/usr/local/lib/cpu-layout.sh}"
 
 SLURM_PROLOG=/usr/local/lib/slurm-task-prolog.sh
 LOG=${_SLURM_BOOT_LOG:-/var/log/slurm-boot.log}
+ETC=${_SLURM_ETC:-/etc/slurm}
+SPOOL=${_SLURM_SPOOL:-/var/spool/slurm}
+RUN=${_SLURM_RUN:-/run/slurm}
+MUNGE_DIR=${_SLURM_MUNGE_DIR:-/etc/munge}
+WAIT_SECONDS=30
+
+log() { echo "$(date '+%F %T') slurm-boot: $*" >> "$LOG" 2>/dev/null || true; }
+
+status() {
+    mkdir -p "$RUN" 2>/dev/null
+    echo "$*" > "$RUN/boot-status" 2>/dev/null || true
+}
+
+if ! source "${_CPU_LAYOUT_LIB:-/usr/local/lib/cpu-layout.sh}" 2>/dev/null; then
+    log "cannot source cpu-layout.sh"
+    status "skipped: cannot source cpu-layout.sh"
+    [[ ${1:-} == start ]] && exit 0
+    exit 1
+fi
 
 # Prints the /dev/nvidiaM minor of each GPU, one per line, in nvidia-smi index
 # order. Nothing if there is no nvidia-smi or no GPU.
@@ -27,10 +47,28 @@ _gpu_minors() {
     "$smi" -q 2>/dev/null | sed -n 's/^[[:space:]]*Minor Number[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p'
 }
 
+# Prints the node memory in MiB: min(cgroup limit, MemTotal).
+_mem_mib() {
+    local v2="${_MEM_CGROUP_V2:-/sys/fs/cgroup/memory.max}"
+    local v1="${_MEM_CGROUP_V1:-/sys/fs/cgroup/memory/memory.limit_in_bytes}"
+    local meminfo="${_MEMINFO:-/proc/meminfo}"
+    local mib limit
+    mib=$(( $(sed -n 's/^MemTotal:[[:space:]]*\([0-9]*\) kB.*/\1/p' "$meminfo") / 1024 ))
+    for f in "$v2" "$v1"; do
+        [[ -f $f ]] || continue
+        limit=$(< "$f")
+        [[ $limit =~ ^[0-9]+$ ]] || continue
+        limit=$(( limit / 1048576 ))
+        (( limit > 0 && limit < mib )) && mib=$limit
+    done
+    echo "$mib"
+}
+
 render() {
     local out=$1 host jobs maxid1 spec="" id g
     host=$(hostname -s)
     jobs=$(cpu_job_cores)
+    [[ -n $jobs ]] || { log "no job cores"; return 1; }
     mkdir -p "$out"
 
     # IDs in 0..maxid1-1 that are not job cores.
@@ -44,6 +82,11 @@ render() {
     local minors
     mapfile -t minors < <(_gpu_minors)
     g=${#minors[@]}
+    local smi="${_SLURM_SMI:-nvidia-smi}" listed=0
+    if command -v "$smi" >/dev/null 2>&1; then
+        listed=$("$smi" -L 2>/dev/null | grep -c '^GPU')
+    fi
+    (( g < listed )) && log "warning: parsed $g GPU minors but nvidia-smi -L lists $listed"
     : > "$out/gres.conf"
     local m
     for m in "${minors[@]}"; do
@@ -61,8 +104,8 @@ StateSaveLocation=/var/spool/slurm/ctld
 SlurmdSpoolDir=/var/spool/slurm/d
 SlurmctldLogFile=/var/log/slurm/slurmctld.log
 SlurmdLogFile=/var/log/slurm/slurmd.log
-SlurmctldPidFile=/run/slurmctld.pid
-SlurmdPidFile=/run/slurmd.pid
+SlurmctldPidFile=/run/slurm/slurmctld.pid
+SlurmdPidFile=/run/slurm/slurmd.pid
 SelectType=select/cons_tres
 SelectTypeParameters=CR_Core
 ProctrackType=proctrack/linuxproc
@@ -73,7 +116,7 @@ MpiDefault=none
 TaskProlog=$SLURM_PROLOG
 CONF
         (( g > 0 )) && echo "GresTypes=gpu"
-        local node="NodeName=$host CPUs=$maxid1"
+        local node="NodeName=$host CPUs=$maxid1 RealMemory=$(_mem_mib)"
         [[ -n $spec ]] && node+=" CpuSpecList=$spec"
         (( g > 0 )) && node+=" Gres=gpu:$g"
         echo "$node State=UNKNOWN"
@@ -84,44 +127,71 @@ CONF
     echo "CgroupPlugin=cgroup/v1" > "$out/cgroup.conf"
 }
 
-log() { echo "$(date '+%F %T') slurm-boot: $*" >> "$LOG"; }
-
+FAIL=""
 # Runs a command, logging (never propagating) failure.
 try() {
-    "$@" >> "$LOG" 2>&1 || log "failed: $*"
+    "$@" >> "$LOG" 2>&1 || { log "failed: $*"; FAIL=${FAIL:-$*}; }
+}
+
+# True when the controller answers and slurmd runs: nothing to restart.
+_already_up() {
+    timeout 2 scontrol ping 2>/dev/null | grep -q ' is UP' && pgrep -x slurmd >/dev/null 2>&1
+}
+
+# Stops the daemons, waiting (bounded) for them to exit, then SIGKILLs.
+_stop_daemons() {
+    local names=(slurmd slurmctld slurmscriptd slurmstepd munged) n i
+    command -v pkill >/dev/null 2>&1 || return 0
+    for n in "${names[@]}"; do pkill -x "$n"; done
+    for (( i = 0; i < 20; i++ )); do
+        pgrep -x "$(IFS='|'; echo "${names[*]}")" >/dev/null 2>&1 || return 0
+        sleep 0.5
+    done
+    for n in "${names[@]}"; do pkill -9 -x "$n"; done
+    sleep 1
 }
 
 start() {
-    mkdir -p "$(dirname "$LOG")"
+    mkdir -p "$(dirname "$LOG")" 2>/dev/null
     log "start"
 
-    if command -v pkill >/dev/null 2>&1; then
-        pkill -9 -x slurmd; pkill -9 -x slurmctld
-        pkill -9 -x slurmscriptd; pkill -9 -x slurmstepd; pkill -x munged
-        sleep 2
+    if _already_up; then
+        log "already up"
+        status ok
+        return 0
     fi
-    rm -rf /var/spool/slurm/ctld
-    mkdir -p /var/spool/slurm/ctld /var/spool/slurm/d /var/log/slurm /run/munge /etc/munge /etc/slurm
+    if [[ -z $(cpu_job_cores) ]]; then
+        log "no job cores; skipping Slurm"
+        status "skipped: no job cores"
+        return 0
+    fi
 
-    try render /etc/slurm
-    if [[ ! -f /etc/munge/munge.key ]]; then
-        try dd if=/dev/urandom of=/etc/munge/munge.key bs=1 count=1024
-    fi
-    try chown munge:munge /etc/munge/munge.key /run/munge
-    try chmod 400 /etc/munge/munge.key
+    _stop_daemons
+    rm -rf "$SPOOL/ctld"
+    mkdir -p "$SPOOL/ctld" "$SPOOL/d" /var/log/slurm "$RUN" /run/munge "$MUNGE_DIR" "$ETC" 2>/dev/null
+
+    try render "$ETC"
+    # Fresh key per pod: the one the apt package makes is public in the image.
+    local key="$MUNGE_DIR/munge.key"
+    rm -f "$key"
+    try dd if=/dev/urandom of="$key" bs=1 count=1024
+    try chown munge:munge "$key" /run/munge
+    try chmod 400 "$key"
     try su -s /bin/sh munge -c munged
     try slurmctld
     try slurmd
 
-    local i
-    for i in $(seq 30); do
-        if sinfo -h -o '%t' 2>/dev/null | grep -qx 'idle'; then
-            log "node idle after ${i}s"
+    local end=$(( SECONDS + WAIT_SECONDS ))
+    while (( SECONDS < end )); do
+        if timeout 2 sinfo -h -o '%t' 2>/dev/null | grep -qx 'idle'; then
+            log "node idle"
+            status ok
             return 0
         fi
         sleep 1
     done
-    log "node not idle after 30s"
+    log "node not idle after ${WAIT_SECONDS}s"
+    status "failed: ${FAIL:-node not idle after ${WAIT_SECONDS}s}"
 }
 
 case ${1:-} in

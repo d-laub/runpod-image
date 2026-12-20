@@ -18,7 +18,7 @@ _layout() {
     echo "$1" > "$TMPD/cpu.max"
     printf 'Name:\tinit\nCpus_allowed_list:\t%s\n' "$2" > "$TMPD/status"
     env -i PATH="$PATH" HOME="$HOME" \
-        _CPU_STATUS="$TMPD/status" \
+        _CPU_STATUS="$TMPD/status" _CPU_SNAPSHOT="${SNAPSHOT:-/nonexistent}" \
         _CGROUP_V2_CPU_MAX="$TMPD/cpu.max" \
         _CGROUP_V1_QUOTA=/nonexistent _CGROUP_V1_PERIOD=/nonexistent \
         bash --norc --noprofile -c "source '$LIB'; $3"
@@ -80,4 +80,21 @@ _layout() {
 @test "singletons and ranges compress correctly" {
     run _layout "max 100000" "1,3-4,6,8-9" 'cpu_shell_cores'
     [ "$output" = "1,3-4,6,8-9" ]
+}
+
+@test "snapshot wins over a pinned PID 1 status" {
+    echo "1-28,32-63,65-92,96-127" > "$TMPD/snap"
+    SNAPSHOT="$TMPD/snap" run _layout "max 100000" "1-8" 'cpu_list_count "$(cpu_job_cores)"'
+    [ "$output" = "112" ]
+}
+
+@test "no snapshot: falls back to PID 1 status" {
+    run _layout "max 100000" "1-8" 'cpu_job_cores'
+    [ "$output" = "1-8" ]
+}
+
+@test "empty snapshot: falls back to PID 1 status" {
+    : > "$TMPD/snap"
+    SNAPSHOT="$TMPD/snap" run _layout "max 100000" "1-8" 'cpu_job_cores'
+    [ "$output" = "1-8" ]
 }
