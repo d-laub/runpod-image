@@ -22,8 +22,8 @@ GPU_MON_WINDOW seconds is judged:
 A job with `--gres=gpu:2` holds two cards; each is judged on its own but both
 belong to the same job and session. It also flags processes that use a card
 without belonging to the job that holds it ("outside-slurm") for
-GPU_MON_UNLOCKED_GRACE seconds. If scontrol is missing or fails, every card
-counts as unheld and `status` says Slurm is unavailable.
+GPU_MON_UNLOCKED_GRACE seconds. If scontrol is missing or fails, nothing is judged
+and no timer advances until it answers again; `status` says Slurm is unavailable.
 
 An alert is appended, one JSON line, to $GPU_MON_DIR/alerts/<session>.jsonl and
 repeated every GPU_MON_REPEAT seconds while the problem lasts. gpu-lock-hook.sh
@@ -166,7 +166,7 @@ def sample_gpus():
 @dataclasses.dataclass(frozen=True)
 class Job:
     id: int
-    pids: frozenset[int]
+    pids: frozenset[int] | None  # None: listpids failed, membership unknown
     start: float  # epoch seconds the job started
 
 
@@ -208,9 +208,9 @@ def slurm_gpu_jobs():
         jid = int(m.group(1))
         try:
             rows = scontrol("listpids", str(jid)).splitlines()
+            pids = frozenset(int(r.split()[0]) for r in rows if r.split() and r.split()[0].isdigit())
         except (OSError, subprocess.SubprocessError):
-            rows = []
-        pids = frozenset(int(r.split()[0]) for r in rows if r.split() and r.split()[0].isdigit())
+            pids = None
         st = re.search(r"StartTime=(\S+)", block)
         job = Job(jid, pids, parse_start(st.group(1), time.time()) if st else time.time())
         for gpu in gpus:
@@ -362,9 +362,10 @@ def judge(gpu, g, alloc, now):
     while alloc.samples and alloc.samples[0][0] < now - WINDOW:
         alloc.samples.popleft()
     # The job on the card is its biggest GPU process that belongs to the job, else any job process.
-    procs = sorted((p for p in g["procs"] if p[0] in job.pids), key=lambda p: -p[1])
-    pid = procs[0][0] if procs else min(job.pids, default=None)
-    session, job_dir = owner([p for p in (pid, *sorted(job.pids)) if p])
+    jpids = job.pids or frozenset()
+    procs = sorted((p for p in g["procs"] if p[0] in jpids), key=lambda p: -p[1])
+    pid = procs[0][0] if procs else min(jpids, default=None)
+    session, job_dir = owner([p for p in (pid, *sorted(jpids)) if p])
     mean = sum(s[1] for s in alloc.samples) / len(alloc.samples)
     held_for = now - alloc.since
     state = "warming"
@@ -415,12 +416,18 @@ def run():
             gpus = None
         if gpus is not None:
             jobs = slurm_gpu_jobs()
+            # While Slurm is unavailable nothing is judged and no timer advances:
+            # allocations, sample windows and outside-Slurm grace timers wait for it.
             status = {"time": time.time(), "threshold": THRESH, "window": WINDOW,
                       "slurm": jobs is not None, "gpus": {}}
-            jobs = jobs or {}
             live = set()
             for gpu, g in sorted(gpus.items()):
                 st = {"util": g["util"], "procs": [p for p, _ in g["procs"]]}
+                status["gpus"][str(gpu)] = st
+                if jobs is None:
+                    st["state"] = "unknown"
+                    live.update(k for k in outside if k[0] == gpu)
+                    continue
                 job = jobs.get(gpu)
                 if job is not None:
                     if gpu not in allocs or allocs[gpu].job.id != job.id:
@@ -431,7 +438,10 @@ def run():
                     allocs.pop(gpu, None)
                     st.update(state="outside-slurm" if g["procs"] else "free")
                 for pid, _ in g["procs"]:
-                    if job is not None and pid in job.pids:
+                    if job is not None and (job.pids is None or pid in job.pids):
+                        # Unknown membership (listpids failed): don't judge this tick.
+                        if job.pids is None:
+                            live.update(k for k in outside if k[:2] == (gpu, pid))
                         continue
                     key = (gpu, pid, starttime(pid))
                     live.add(key)
@@ -445,7 +455,6 @@ def run():
                                       "job_dir": job_dir, "cwd": cwd(pid), "cmd": cmd,
                                       "message": message("outside-slurm", gpu, None, pid, cmd, now - seen[0], 0, 0)})
                         log(f"gpu{gpu} used outside Slurm by pid {pid}, session {session}")
-                status["gpus"][str(gpu)] = st
             for key in set(outside) - live:
                 del outside[key]
             tmp = f"{DIR}/status.json.tmp"

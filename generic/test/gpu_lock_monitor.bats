@@ -152,15 +152,48 @@ hook() { printf '%s' "$2" | env GPU_MON_DIR="$TMPD/run" GPU_MON_WATCH_POLL=0.1 b
     [ ! -e "$TMPD/run/alerts/sess-a.jsonl" ] || ! grep -q outside-slurm "$TMPD/run/alerts/sess-a.jsonl"
 }
 
-@test "no Slurm (scontrol fails) treats every card as unheld" {
+@test "no Slurm (scontrol fails) raises no alert, even past the grace period" {
     env CLAUDE_CODE_SESSION_ID=sess-b sleep 300 3>&- &
     pids+=($!)
     on_card GPU-b $!
     printf '#!/bin/sh\nexit 1\n' >"$TMPD/scontrol"
     monitor
-    [ "$(kinds "$TMPD/run/alerts/sess-b.jsonl")" = "outside-slurm:1" ]
+    [ ! -e "$TMPD/run/alerts/sess-b.jsonl" ]
     run env GPU_MON_DIR="$TMPD/run" python3 "$MON" status
     [[ $output == *"Slurm unavailable"* ]]
+}
+
+@test "an allocation's sample window survives one failed Slurm tick" {
+    job 7 0 sess-a
+    on_card GPU-a "$last"
+    cp "$TMPD/scontrol" "$TMPD/scontrol.ok"
+    # Tick 2 fails; ticks 1 and 3 work. GRACE=0 needs 3 samples to judge, so an
+    # alert at tick 3 shows the window was kept (a dropped allocation has 1).
+    cat >"$TMPD/scontrol" <<EOF
+#!/usr/bin/env bash
+if [ "\$1" = -d ]; then
+    n=\$(cat "$TMPD/n" 2>/dev/null || echo 0); echo \$((n + 1)) >"$TMPD/n"
+    [ "\$n" -eq 1 ] && exit 1
+fi
+exec "$TMPD/scontrol.ok" "\$@"
+EOF
+    chmod +x "$TMPD/scontrol"
+    monitor
+    [ "$(kinds "$TMPD/run/alerts/sess-a.jsonl")" = "underused:0" ]
+}
+
+@test "a failed listpids does not flag the job's own processes" {
+    job 7 0 sess-a
+    on_card GPU-a "$last"
+    cp "$TMPD/scontrol" "$TMPD/scontrol.ok"
+    cat >"$TMPD/scontrol" <<EOF
+#!/usr/bin/env bash
+[ "\$1" = listpids ] && exit 1
+exec "$TMPD/scontrol.ok" "\$@"
+EOF
+    chmod +x "$TMPD/scontrol"
+    monitor
+    ! grep -q outside-slurm "$TMPD/run/alerts/sess-a.jsonl"
 }
 
 @test "a missing scontrol does not crash the monitor" {
