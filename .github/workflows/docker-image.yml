@@ -156,10 +156,12 @@ jobs:
         with:
           images: ghcr.io/${{ env.IMAGE_NAME }}
           # The branch tag carries the variant suffix: without it both matrix
-          # legs would race to publish the same `:main` tag.
+          # legs would race to publish the same `:main` tag. The shared
+          # :gpu/:cpu and build-id tags are default-branch only, so a
+          # workflow_dispatch from a feature branch publishes just its own tag.
           tags: |
-            type=raw,value=${{ matrix.variant }}
-            type=raw,value=${{ matrix.variant }}-${{ needs.resolve.outputs.build_id }}
+            type=raw,value=${{ matrix.variant }},enable={{is_default_branch}}
+            type=raw,value=${{ matrix.variant }}-${{ needs.resolve.outputs.build_id }},enable={{is_default_branch}}
             type=ref,event=branch,suffix=-${{ matrix.variant }}
             ${{ matrix.extra_tags }}
 
@@ -212,6 +214,11 @@ jobs:
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             # PRs don't push generic — build on the last main generic image.
             echo "BASE_IMAGE=ghcr.io/${IMAGE_NAME}:${{ matrix.variant }}" >> "$GITHUB_ENV"
+          elif [ "${{ github.ref_name }}" != "${{ github.event.repository.default_branch }}" ]; then
+            # Branch builds push only their branch tag (same sanitising as
+            # docker/metadata-action's type=ref,event=branch).
+            branch=$(printf '%s' "${{ github.ref_name }}" | sed 's/[^a-zA-Z0-9._-]\+/-/g')
+            echo "BASE_IMAGE=ghcr.io/${IMAGE_NAME}:${branch}-${{ matrix.variant }}" >> "$GITHUB_ENV"
           else
             # Immutable per-build tag the `generic` job just pushed.
             echo "BASE_IMAGE=ghcr.io/${IMAGE_NAME}:${{ matrix.variant }}-${{ needs.resolve.outputs.build_id }}" >> "$GITHUB_ENV"
@@ -223,8 +230,9 @@ jobs:
         with:
           images: ghcr.io/${{ env.IMAGE_NAME }}
           tags: |
-            type=raw,value=${{ matrix.flavor }}-${{ matrix.variant }}
-            type=raw,value=${{ matrix.flavor }}-${{ matrix.variant }}-${{ needs.resolve.outputs.build_id }}
+            type=raw,value=${{ matrix.flavor }}-${{ matrix.variant }},enable={{is_default_branch}}
+            type=raw,value=${{ matrix.flavor }}-${{ matrix.variant }}-${{ needs.resolve.outputs.build_id }},enable={{is_default_branch}}
+            type=ref,event=branch,prefix=${{ matrix.flavor }}-,suffix=-${{ matrix.variant }},enable=${{ github.ref_name != github.event.repository.default_branch }}
 
       - name: Build and push
         uses: docker/build-push-action@v6
