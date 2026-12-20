@@ -167,8 +167,8 @@ hook() { printf '%s' "$2" | env GPU_MON_DIR="$TMPD/run" GPU_MON_WATCH_POLL=0.1 b
     job 7 0 sess-a
     on_card GPU-a "$last"
     cp "$TMPD/scontrol" "$TMPD/scontrol.ok"
-    # Tick 2 fails; ticks 1 and 3 work. GRACE=0 needs 3 samples to judge, so an
-    # alert at tick 3 shows the window was kept (a dropped allocation has 1).
+    # Tick 2 fails; ticks 1, 3 and 4 work. Judging needs 3 samples, so an alert
+    # at tick 4 shows the window survived (a dropped allocation has only 2).
     cat >"$TMPD/scontrol" <<EOF
 #!/usr/bin/env bash
 if [ "\$1" = -d ]; then
@@ -178,7 +178,7 @@ fi
 exec "$TMPD/scontrol.ok" "\$@"
 EOF
     chmod +x "$TMPD/scontrol"
-    monitor
+    monitor _GPU_MON_TICKS=4
     [ "$(kinds "$TMPD/run/alerts/sess-a.jsonl")" = "underused:0" ]
 }
 
