@@ -24,7 +24,9 @@ RUN apt-get update \
         ca-certificates \
         curl \
         git \
+        munge \
         rsync \
+        slurm-wlm \
     && rm -rf /var/lib/apt/lists/*
 
 # Build-time: install dlaub-togo shell + pixi globals + Claude tooling into
@@ -45,6 +47,12 @@ COPY cgroup-threads.sh /etc/profile.d/cgroup-threads.sh
 COPY reap-stale-exec.sh /usr/local/bin/reap-stale-exec
 RUN chmod 0755 /usr/local/bin/reap-stale-exec
 
+# Single-node Slurm, started at boot by pre_start.sh. The prolog sets thread
+# counts to each job's CPU count.
+COPY slurm-boot.sh /usr/local/bin/slurm-boot
+COPY slurm-task-prolog.sh /usr/local/lib/slurm-task-prolog.sh
+RUN chmod 0755 /usr/local/bin/slurm-boot /usr/local/lib/slurm-task-prolog.sh
+
 # Claude chat logs (~/.claude/projects, history.jsonl) move to /workspace/claude
 # and are symlinked back at every boot, when a volume is mounted there.
 # /start.sh runs /pre_start.sh before sshd/Jupyter, so before any session.
@@ -59,9 +67,6 @@ RUN cat /tmp/extend-bashrc.sh >> /root/.bashrc && rm /tmp/extend-bashrc.sh
 # Global Claude instructions describing the ephemeral-/root, git-for-code,
 # volume-only-for-data filesystem pattern, so pod work follows it.
 COPY CLAUDE.md /root/.claude/CLAUDE.md
-
-# GPU arbitration is flock on /root/.locks/gpuN (see CLAUDE.md "GPUs: locks only").
-RUN mkdir -p /root/.locks
 
 # Tells the Claude Code session that owns a job when its GPU lock sits on an
 # idle or underused card, or when it uses a card without the lock. Started from
