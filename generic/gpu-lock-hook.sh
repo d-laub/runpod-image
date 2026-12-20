@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Claude Code and Antigravity CLI (agy) hook: delivers gpu-lock-monitor alerts
-# (a GPU lock this session's job holds on an underused card, or a card used
-# without its lock) into the session that owns the job. gpu-lock-monitor
+# (a Slurm GPU job of this session on an underused card, or a card used
+# outside Slurm) into the session that owns the job. gpu-lock-monitor
 # installs it in ~/.claude/settings.json and ~/.gemini/config/hooks.json for
 # every session on the pod.
 #
