@@ -100,7 +100,7 @@ because the limits are what do the killing:
   Memory headroom excludes page cache, because the kernel can free that.
 - When a check trips, it SIGSTOPs running jobs (it doesn't kill them) and warns
   every terminal. Shells, sshd, tmux/zellij/aoe, editor servers, Claude Code,
-  agy and the Slurm daemons (`slurmctld`, `slurmd`, `slurmstepd`, `munged`)
+  agy and the Slurm daemons (`slurmctld`, `slurmd`, `slurmstepd`, `slurmscriptd`, `munged`)
   keep running, and so do commands you start after the pause, so you can clean
   up: delete files, or for memory, kill one of the paused jobs the warning
   names. Once the tripped resource recovers, the jobs continue. If it keeps

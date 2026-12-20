@@ -99,7 +99,7 @@ render() {
     {
         cat <<CONF
 ClusterName=dev
-SlurmctldHost=$host
+SlurmctldHost=$host(127.0.0.1)
 AuthType=auth/munge
 SlurmUser=root
 SlurmdUser=root
@@ -116,10 +116,17 @@ TaskPlugin=task/affinity
 TaskPluginParam=None
 SlurmdParameters=config_overrides
 MpiDefault=none
+# Without accounting the main scheduler holds batch jobs as InvalidAccount and
+# only the backfill pass starts them (every 30 s by default). Measured with
+# slurm-wlm 23.11.4; sbatch jobs started after ~27 s.
+SchedulerParameters=bf_interval=1
+ReturnToService=2
+# Keep finished jobs for a day so scontrol show job still has their ExitCode.
+MinJobAge=86400
 TaskProlog=$SLURM_PROLOG
 CONF
         (( g > 0 )) && echo "GresTypes=gpu"
-        local node="NodeName=$host CPUs=$maxid1 RealMemory=$(_mem_mib)"
+        local node="NodeName=$host NodeAddr=127.0.0.1 CPUs=$maxid1 RealMemory=$(_mem_mib)"
         [[ -n $spec ]] && node+=" CpuSpecList=$spec"
         (( g > 0 )) && node+=" Gres=gpu:$g"
         echo "$node State=UNKNOWN"
@@ -183,9 +190,10 @@ start() {
     umask "$old_umask"
     try chown munge:munge "$key" "$MUNGE_RUN"
     try chmod 400 "$key"
-    try su -s /bin/sh munge -c munged
-    try slurmctld
-    try slurmd
+    # timeout: a daemon that hangs in the foreground must not block boot.
+    try timeout 30 su -s /bin/sh munge -c munged
+    try timeout 30 slurmctld
+    try timeout 30 slurmd
 
     local end=$(( SECONDS + WAIT_SECONDS ))
     while (( SECONDS < end )); do

@@ -38,7 +38,7 @@ COPY setup_bash.sh /tmp/setup_bash.sh
 RUN DLAUB_TOGO_REF="${DLAUB_TOGO_REF}" bash /tmp/setup_bash.sh \
     && rm /tmp/setup_bash.sh
 
-# Sets CPU affinity + thread-count env vars from CFS quota on every login shell
+# Sets CPU affinity + thread-count env vars (core split from cpu-layout.sh) on every login shell
 # and job runner entry point that uses bash -l / bash --login.
 COPY cpu-layout.sh /usr/local/lib/cpu-layout.sh
 COPY cgroup-threads.sh /etc/profile.d/cgroup-threads.sh
@@ -70,8 +70,8 @@ RUN cat /tmp/extend-bashrc.sh >> /root/.bashrc && rm /tmp/extend-bashrc.sh
 # volume-only-for-data filesystem pattern, so pod work follows it.
 COPY CLAUDE.md /root/.claude/CLAUDE.md
 
-# Tells the Claude Code session that owns a job when its GPU lock sits on an
-# idle or underused card, or when it uses a card without the lock. Started from
+# Tells the Claude Code session that owns a Slurm job when the GPU it holds sits
+# idle or underused, or when a process uses a GPU that no job holds. Started from
 # .bashrc (extend-bashrc.sh); the hook lives next to the daemon, which installs it.
 COPY gpu-lock-monitor.py gpu-lock-hook.sh /opt/gpu-lock-monitor/
 RUN chmod 0755 /opt/gpu-lock-monitor/gpu-lock-monitor.py \

@@ -48,7 +48,7 @@ determine image content. That is what keeps the tag immutable: because upstream
 [CI](#ci)), a tag keyed on the repo SHA alone would silently change content
 under anyone who pinned it.
 
-Branch pushes also publish `<branch>-gpu` / `<branch>-cpu`.
+Only pushes to `main`/`master` build and publish. To publish a branch image, run `gh workflow run docker-image.yml --ref <branch>` (`workflow_dispatch`), which publishes `<branch>-gpu` / `<branch>-cpu`.
 
 ## Build locally
 

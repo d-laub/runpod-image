@@ -476,7 +476,7 @@ def status():
     print(f"gpu-lock-monitor, {time.time() - s['time']:.0f}s ago: mean over {dur(s['window'])}, "
           f"alert below {s['threshold']:.0f}%")
     if not s.get("slurm", True):
-        print("Slurm unavailable (scontrol missing or failing): every card counts as unheld")
+        print("Slurm unavailable (scontrol missing or failing): allocations are kept and nothing is judged until Slurm is back")
     print(f"{'gpu':>3} {'now':>4} {'mean':>5} {'state':<13} {'alloc':>6} {'job':>6} {'session':<8} cmd")
     for gpu, g in sorted(s["gpus"].items(), key=lambda kv: int(kv[0])):
         mean = f"{g['mean_util']:.0f}%" if "mean_util" in g else "-"

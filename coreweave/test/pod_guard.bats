@@ -217,12 +217,12 @@ wait_state() {
     [ "$st" = SSS ]
 }
 
-# Starts the four Slurm daemons plus a "python" job process (what slurmstepd
+# Starts the five Slurm daemons plus a "python" job process (what slurmstepd
 # runs), sets free space to $1 %, and checks the job stops and the daemons don't.
 slurm_daemons_spared_at() {
     mkdir "$TMPD/spared"
     pids=()
-    for c in slurmctld slurmd slurmstepd munged; do
+    for c in slurmctld slurmd slurmstepd slurmscriptd munged; do
         make_sleeper "$TMPD/spared/$c"
         "$TMPD/spared/$c" 1000 >/dev/null 2>&1 3>&- &
         pids+=($!)
@@ -237,7 +237,7 @@ slurm_daemons_spared_at() {
     wait_state "$job" T
     st=$(for p in "${pids[@]}"; do state "$p"; done | tr -d '\n')
     kill "${pids[@]}" "$job"
-    [ "$st" = SSSS ]
+    [ "$st" = SSSSS ]
 }
 
 @test "Slurm daemons are never paused, jobs are" {

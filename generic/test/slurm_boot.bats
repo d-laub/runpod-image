@@ -46,7 +46,11 @@ _render() {
 @test "dev pod layout with 8 GPUs" {
     _stub_smi 0 1 2 3 4 5 6 7
     _render "max 100000" "1-28,32-63,65-92,96-127" "$TMPD/bin/nvidia-smi"
-    grep -qx 'NodeName=.* CPUs=128 RealMemory=1024 CpuSpecList=0-8,29-31,64,93-95 Gres=gpu:8 State=UNKNOWN' "$TMPD/out/slurm.conf"
+    grep -qx 'NodeName=.* NodeAddr=127.0.0.1 CPUs=128 RealMemory=1024 CpuSpecList=0-8,29-31,64,93-95 Gres=gpu:8 State=UNKNOWN' "$TMPD/out/slurm.conf"
+    grep -qx "SlurmctldHost=$(hostname -s)(127.0.0.1)" "$TMPD/out/slurm.conf"
+    grep -qx 'ReturnToService=2' "$TMPD/out/slurm.conf"
+    grep -qx 'MinJobAge=86400' "$TMPD/out/slurm.conf"
+    grep -qx 'SchedulerParameters=bf_interval=1' "$TMPD/out/slurm.conf"
     grep -qx 'GresTypes=gpu' "$TMPD/out/slurm.conf"
     grep -qx 'TaskProlog=/usr/local/lib/slurm-task-prolog.sh' "$TMPD/out/slurm.conf"
     grep -qx 'TaskPlugin=task/affinity' "$TMPD/out/slurm.conf"
@@ -69,13 +73,13 @@ _render() {
 
 @test "8-core quota on 64-core host: no spec cores" {
     _render "800000 100000" "0-63"
-    grep -qx 'NodeName=.* CPUs=8 RealMemory=1024 State=UNKNOWN' "$TMPD/out/slurm.conf"
+    grep -qx 'NodeName=.* NodeAddr=127.0.0.1 CPUs=8 RealMemory=1024 State=UNKNOWN' "$TMPD/out/slurm.conf"
     ! grep -q CpuSpecList "$TMPD/out/slurm.conf"
 }
 
 @test "sparse cpuset below split threshold: spec = ids outside the cpuset" {
     _render "max 100000" "1-3,5-7,9-12"
-    grep -qx 'NodeName=.* CPUs=13 RealMemory=1024 CpuSpecList=0,4,8 State=UNKNOWN' "$TMPD/out/slurm.conf"
+    grep -qx 'NodeName=.* NodeAddr=127.0.0.1 CPUs=13 RealMemory=1024 CpuSpecList=0,4,8 State=UNKNOWN' "$TMPD/out/slurm.conf"
 }
 
 # Hermetic `start`: every root is redirected into $TMPD and every external
@@ -120,13 +124,24 @@ _start() {
     [ "$(grep -v pkill "$TMPD/calls" | grep -E 'su|slurmctld|slurmd' | tr '\n' ' ')" = "su slurmctld slurmd " ]
 }
 
+@test "start (stubbed): daemon starts are wrapped in timeout" {
+    _start_env
+    printf '#!/bin/sh\necho "timeout $*" >> "%s/calls"\nshift; exec "$@"\n' "$TMPD" > "$TMPD/stub/timeout"
+    chmod +x "$TMPD/stub/timeout"
+    run _start
+    [ "$status" -eq 0 ]
+    grep -qx 'timeout 30 slurmctld' "$TMPD/calls"
+    grep -qx 'timeout 30 slurmd' "$TMPD/calls"
+    grep -qx 'timeout 30 su -s /bin/sh munge -c munged' "$TMPD/calls"
+}
+
 @test "start (stubbed): slurmctld missing exits 0, logs it, status failed" {
     _start_env
     rm "$TMPD/stub/slurmctld"
     run _start STUB_SINFO=down
     [ "$status" -eq 0 ]
     grep -q slurmctld "$TMPD/log"
-    grep -q '^failed: slurmctld' "$TMPD/run/boot-status"
+    grep -q '^failed: timeout 30 slurmctld' "$TMPD/run/boot-status"
 }
 
 @test "start (stubbed): already up is a no-op" {
@@ -185,9 +200,22 @@ _prolog() {
     run _prolog "3-4" SLURM_CPUS_PER_TASK=16
     [ "$status" -eq 0 ]
     [ "${lines[1]}" = "export OMP_NUM_THREADS=16" ]
-    [ "${#lines[@]}" -eq 13 ]
+    [ "${#lines[@]}" -eq 14 ]
     [ "${lines[0]}" = "export CUDA_DEVICE_ORDER=PCI_BUS_ID" ]
-    [ -z "$(printf '%s\n' "${lines[@]:1}" | grep -v '^export [A-Z_]*=16$')" ]
+    [ "${lines[13]}" = "export CUDA_VISIBLE_DEVICES=" ]
+    [ -z "$(printf '%s\n' "${lines[@]:1:12}" | grep -v '^export [A-Z_]*=16$')" ]
+}
+
+@test "prolog empties CUDA_VISIBLE_DEVICES for a job with no GPU, whatever the submitter had" {
+    run _prolog "3-4" CUDA_VISIBLE_DEVICES=0,1 SLURM_CPUS_PER_TASK=2
+    [ "${lines[-1]}" = "export CUDA_VISIBLE_DEVICES=" ]
+}
+
+@test "prolog leaves CUDA_VISIBLE_DEVICES alone when a GPU is allocated" {
+    run _prolog "3-4" SLURM_CPUS_PER_TASK=2 SLURM_JOB_GPUS=0
+    [[ "$output" != *CUDA_VISIBLE_DEVICES* ]]
+    run _prolog "3-4" SLURM_CPUS_PER_TASK=2 SLURM_STEP_GPUS=1
+    [[ "$output" != *CUDA_VISIBLE_DEVICES* ]]
 }
 
 @test "prolog overrides thread vars inherited from the submitting shell" {

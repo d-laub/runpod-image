@@ -61,6 +61,13 @@ Slurm starts at boot and is configured from the real cpuset and GPUs.
   (and the agents started from them) are pinned to the first 8 usable cores
   and have `CUDA_VISIBLE_DEVICES=""`. Slurm jobs get the remaining cores and
   all the GPUs. Smaller pods have no split.
+- **Boot status and logs.** `/run/slurm/boot-status` holds `ok`,
+  `skipped: <reason>` or `failed: <reason>` from the last `slurm-boot start`.
+  Logs: `/var/log/slurm-boot.log` and `/var/log/slurm/*.log` (`slurmctld.log`,
+  `slurmd.log`). `slurm-boot start` is a no-op when Slurm is healthy and
+  restarts every daemon (killing running jobs) when it is half up. Finished
+  jobs stay visible in `scontrol show job <id>` for a day (`MinJobAge`); there
+  is no accounting, so `sacct` does not work.
 - **Jobs.** A job gets 1 core without `-c`, and GPUs only with `--gres=gpu:K`.
   Thread-count variables (`OMP_NUM_THREADS` and similar) are set to the job's
   core count. Jobs that don't fit wait in the queue.
