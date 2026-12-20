@@ -35,10 +35,21 @@ Understand the filesystem model before you store anything.
   variables (`OMP_NUM_THREADS` and similar) are set to the job's core count.
   A job that doesn't fit right now waits in the queue.
 - **A queued `srun` blocks**, and that can outlast your tool call's timeout.
-  For anything long, use `sbatch` and follow it with `sbatch --wait` or
-  `squeue`, or run `srun` in the background.
-- **Look and clean up** with `squeue`, `sinfo` and `scancel`. Cancel your own
-  jobs when you are done with them.
+  For anything long, don't hold the tool call open. Run
+  `sbatch -o <logfile> --wrap '...'` (or `sbatch script.sh`) and read the log
+  file. When you need the job's exit code, run `sbatch --wait -o <logfile>
+  --wrap '...'` in the background: like `srun`, it blocks until the job ends
+  and returns the job's exit code.
+- **There is no accounting: `sacct` doesn't work.** A finished job drops out of
+  `squeue`. `scontrol show job <id>` still shows it, with `ExitCode`, for a day
+  (`MinJobAge=86400`). Write output to a log file so you can tell how it ended.
+- **Look and clean up** with `squeue` and `scancel`. Cancel your own jobs when
+  you are done with them. For the capacity jobs can use, run
+  `scontrol show node | grep CPUEfctv`: `sinfo` counts the cores reserved for
+  shells too.
+- **For an interactive session, use `srun --pty bash`** (add `-c N` and
+  `--gres=gpu:K`). Avoid `salloc`: its shell stays on the shell cores with no
+  GPU while it holds the allocation.
 - **A GPU is allocated to a job as a whole card, so keep it busy while the job
   holds it.** Allocate it for the GPU work only: run CPU-only phases
   (preprocessing, writing results, waiting on other jobs) in a separate job or
@@ -52,9 +63,22 @@ Understand the filesystem model before you store anything.
   that belongs to another job's allocation). Treat an alert as a bug in how the
   job uses the GPU: diagnose, fix, and tell the user. While Slurm is unavailable
   the monitor raises no `outside-slurm` alerts, and `gpu-lock-monitor status`
-  says "Slurm unavailable". `gpu-lock-monitor status`
-  shows every card, the job holding it, utilization and how long it has been
+  says "Slurm unavailable". It shows every card, the job holding it, utilization and how long it has been
   allocated.
+
+## When Slurm is down
+
+If `srun`, `squeue` or `sinfo` fail or hang (for example "Unable to contact
+slurm controller"):
+
+- Read `cat /run/slurm/boot-status` (`ok`, `skipped: ...` or `failed: ...`),
+  `/var/log/slurm-boot.log` and `/var/log/slurm/*.log`.
+- Tell the user. Do not run heavy or GPU work in the shell meanwhile, and
+  **never set `CUDA_VISIBLE_DEVICES` yourself** to get a GPU: that bypasses the
+  arbitration that keeps other agents' jobs safe.
+- `slurm-boot start` does nothing when Slurm is healthy, but when it is only
+  half up it restarts every daemon and **kills running jobs**. Run it only
+  after telling the user.
 
 ## Large data (only when a volume is attached)
 
