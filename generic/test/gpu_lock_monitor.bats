@@ -1,10 +1,11 @@
 #!/usr/bin/env bats
 
-# gpu-lock-monitor maps each held /root/.locks/gpuN flock to the Claude Code
+# gpu-lock-monitor maps each GPU allocated to a Slurm job to the Claude Code
 # session whose job holds it and alerts that session when the card sits idle or
-# underused; gpu-lock-hook.sh delivers the alert. Locks here are real flocks on
-# files in a temp dir, held by sleeping processes; nvidia-smi is a fake that
-# reports per-card utilization from $TMPD/gpus and GPU processes from $TMPD/apps.
+# underused; gpu-lock-hook.sh delivers the alert. scontrol is a fake that serves
+# `show job -d` from $TMPD/jobs and `listpids` from $TMPD/pids; job processes
+# are sleeping processes. nvidia-smi is a fake that reports per-card utilization
+# from $TMPD/gpus and GPU processes from $TMPD/apps.
 
 DIR="$(cd "$(dirname "$BATS_TEST_FILENAME")/.." && pwd)"
 MON="$DIR/gpu-lock-monitor.py"
@@ -12,7 +13,6 @@ HOOK="$DIR/gpu-lock-hook.sh"
 
 setup() {
     TMPD="$(mktemp -d)"
-    mkdir -p "$TMPD/locks"
     cat >"$TMPD/smi" <<EOF
 #!/usr/bin/env bash
 case "\$1" in
@@ -23,6 +23,18 @@ EOF
     chmod +x "$TMPD/smi"
     printf '0, GPU-a, 10\n1, GPU-b, 95\n' >"$TMPD/gpus"
     : >"$TMPD/apps"
+    : >"$TMPD/jobs"
+    : >"$TMPD/pids"
+    cat >"$TMPD/scontrol" <<EOF
+#!/usr/bin/env bash
+case "\$1" in
+    -d) cat "$TMPD/jobs" ;;
+    listpids)
+        echo "PID      JOBID    STEPID   LOCALID  GLOBALID"
+        awk -v j="\$2" '\$2 == j' "$TMPD/pids" ;;
+esac
+EOF
+    chmod +x "$TMPD/scontrol"
     pids=()
 }
 
@@ -31,20 +43,33 @@ teardown() {
     rm -rf "$TMPD"
 }
 
-# hold <gpu> <session>: hold the card's lock from a process in that session.
-hold() {
-    env CLAUDE_CODE_SESSION_ID="$2" flock "$TMPD/locks/gpu$1" sleep 300 3>&- &
-    pids+=($!)
-    # Wait until the lock is actually taken.
-    while flock -n "$TMPD/locks/gpu$1" true; do sleep 0.05; done
+# job <id> <gres idx> <session> [env...]: a running job whose one process sleeps
+# in that session. <gres idx> is the IDX list, e.g. 1 or 0,2-3. Sets $last to
+# the pid. JOB_START overrides the start time.
+job() {
+    local id=$1 idx=$2 sess=$3
+    shift 3
+    env CLAUDE_CODE_SESSION_ID="$sess" "$@" sleep 300 3>&- &
     last=$!
+    pids+=($last)
+    local n=${idx//[^0-9,-]/} count
+    count=$(python3 -c 'import sys; print(sum(len(range(int(p.split("-")[0]), int(p.split("-")[-1]) + 1)) for p in sys.argv[1].split(",")))' "$n")
+    cat >>"$TMPD/jobs" <<EOF
+JobId=$id JobName=test
+   JobState=RUNNING Reason=None Dependency=(null)
+   StartTime=${JOB_START:-2020-01-01T00:00:00} EndTime=Unknown Deadline=N/A
+   JOB_GRES=gpu:$count
+     Nodes=host CPU_IDs=9-24 Mem=0 GRES=gpu:$count(IDX:$n)
+
+EOF
+    echo "$last $id 0 0 0" >>"$TMPD/pids"
 }
 
 # on_card <gpu uuid> <pid>: report pid as a process on that card.
 on_card() { echo "$1, $2, 1000" >>"$TMPD/apps"; }
 
 monitor() {
-    env GPU_MON_LOCKS="$TMPD/locks" GPU_MON_DIR="$TMPD/run" _GPU_MON_SMI="$TMPD/smi" \
+    env _GPU_MON_SCONTROL="$TMPD/scontrol" GPU_MON_DIR="$TMPD/run" _GPU_MON_SMI="$TMPD/smi" \
         _GPU_MON_CLAUDE_SETTINGS="$TMPD/settings.json" _GPU_MON_AGY_HOOKS="$TMPD/gemini/config/hooks.json" GPU_MON_INTERVAL=0 GPU_MON_GRACE=0 \
         GPU_MON_UNLOCKED_GRACE=0 _GPU_MON_TICKS=3 "$@" python3 "$MON" run
 }
@@ -53,63 +78,138 @@ kinds() { python3 -c 'import json, sys; print(" ".join(f"{a["kind"]}:{a["gpu"]}"
 
 hook() { printf '%s' "$2" | env GPU_MON_DIR="$TMPD/run" GPU_MON_WATCH_POLL=0.1 bash "$HOOK" "$1"; }
 
-@test "an underused lock alerts the session whose job holds it" {
-    hold 0 sess-a
+@test "an underused GPU job alerts the session whose job holds it" {
+    job 7 0 sess-a
     on_card GPU-a "$last"
     monitor
     [ "$(kinds "$TMPD/run/alerts/sess-a.jsonl")" = "underused:0" ]
     grep -q '"pid": '"$last" "$TMPD/run/alerts/sess-a.jsonl"
+    grep -q '"job": 7' "$TMPD/run/alerts/sess-a.jsonl"
     grep -q 'averaged 10% utilization' "$TMPD/run/alerts/sess-a.jsonl"
 }
 
 @test "a busy card raises no alert" {
-    hold 1 sess-a
+    job 7 1 sess-a
     on_card GPU-b "$last"
     monitor
     [ ! -e "$TMPD/run/alerts/sess-a.jsonl" ]
     python3 -c 'import json, sys; assert json.load(open(sys.argv[1]))["gpus"]["1"]["state"] == "ok"' "$TMPD/run/status.json"
 }
 
-@test "a lock held with nothing on the card is idle" {
-    hold 0 sess-a
+@test "a job holding a card with nothing on the card is idle" {
+    job 7 0 sess-a
     monitor
     [ "$(kinds "$TMPD/run/alerts/sess-a.jsonl")" = "idle:0" ]
 }
 
 @test "nothing is judged before the grace period" {
-    hold 0 sess-a
+    JOB_START=$(date +%Y-%m-%dT%H:%M:%S) job 7 0 sess-a
     on_card GPU-a "$last"
     monitor GPU_MON_GRACE=600
     [ ! -e "$TMPD/run/alerts/sess-a.jsonl" ]
 }
 
 @test "an alert repeats only after GPU_MON_REPEAT" {
-    hold 0 sess-a
+    job 7 0 sess-a
     on_card GPU-a "$last"
     monitor _GPU_MON_TICKS=6
     [ "$(wc -l <"$TMPD/run/alerts/sess-a.jsonl")" -eq 1 ]
 }
 
-@test "using a card without its lock alerts that process's session" {
+@test "a multi-GPU job maps both cards to one session" {
+    job 7 0-1 sess-a
+    printf '0, GPU-a, 10\n1, GPU-b, 10\n' >"$TMPD/gpus"
+    on_card GPU-a "$last"
+    on_card GPU-b "$last"
+    monitor
+    [ "$(kinds "$TMPD/run/alerts/sess-a.jsonl")" = "underused:0 underused:1" ]
+    [ "$(grep -c '"job": 7' "$TMPD/run/alerts/sess-a.jsonl")" -eq 2 ]
+    [ ! -e "$TMPD/run/alerts/_unowned.jsonl" ]
+}
+
+@test "a split GRES index list like 0,2-3 maps every card" {
+    job 7 0,2-3 sess-a
+    printf '0, GPU-a, 10\n1, GPU-b, 10\n2, GPU-c, 10\n3, GPU-d, 10\n' >"$TMPD/gpus"
+    monitor
+    [ "$(kinds "$TMPD/run/alerts/sess-a.jsonl")" = "idle:0 idle:2 idle:3" ]
+}
+
+@test "a process on a card no job holds is outside Slurm" {
     env CLAUDE_CODE_SESSION_ID=sess-b sleep 300 3>&- &
     pids+=($!)
     on_card GPU-b $!
     monitor
-    [ "$(kinds "$TMPD/run/alerts/sess-b.jsonl")" = "unlocked:1" ]
+    [ "$(kinds "$TMPD/run/alerts/sess-b.jsonl")" = "outside-slurm:1" ]
+    grep -q 'OUTSIDE Slurm' "$TMPD/run/alerts/sess-b.jsonl"
+}
+
+@test "a process on another job's card is outside Slurm" {
+    job 7 0 sess-a
+    job 8 1 sess-b
+    on_card GPU-a "$last"
+    monitor
+    [ "$(kinds "$TMPD/run/alerts/sess-b.jsonl")" = "outside-slurm:0 idle:1" ]
+    [ ! -e "$TMPD/run/alerts/sess-a.jsonl" ] || ! grep -q outside-slurm "$TMPD/run/alerts/sess-a.jsonl"
+}
+
+@test "no Slurm (scontrol fails) raises no alert, even past the grace period" {
+    env CLAUDE_CODE_SESSION_ID=sess-b sleep 300 3>&- &
+    pids+=($!)
+    on_card GPU-b $!
+    printf '#!/bin/sh\nexit 1\n' >"$TMPD/scontrol"
+    monitor
+    [ ! -e "$TMPD/run/alerts/sess-b.jsonl" ]
+    run env GPU_MON_DIR="$TMPD/run" python3 "$MON" status
+    [[ $output == *"Slurm unavailable"* ]]
+}
+
+@test "an allocation's sample window survives one failed Slurm tick" {
+    job 7 0 sess-a
+    on_card GPU-a "$last"
+    cp "$TMPD/scontrol" "$TMPD/scontrol.ok"
+    # Tick 2 fails; ticks 1, 3 and 4 work. Judging needs 3 samples, so an alert
+    # at tick 4 shows the window survived (a dropped allocation has only 2).
+    cat >"$TMPD/scontrol" <<EOF
+#!/usr/bin/env bash
+if [ "\$1" = -d ]; then
+    n=\$(cat "$TMPD/n" 2>/dev/null || echo 0); echo \$((n + 1)) >"$TMPD/n"
+    [ "\$n" -eq 1 ] && exit 1
+fi
+exec "$TMPD/scontrol.ok" "\$@"
+EOF
+    chmod +x "$TMPD/scontrol"
+    monitor _GPU_MON_TICKS=4
+    [ "$(kinds "$TMPD/run/alerts/sess-a.jsonl")" = "underused:0" ]
+}
+
+@test "a failed listpids does not flag the job's own processes" {
+    job 7 0 sess-a
+    on_card GPU-a "$last"
+    cp "$TMPD/scontrol" "$TMPD/scontrol.ok"
+    cat >"$TMPD/scontrol" <<EOF
+#!/usr/bin/env bash
+[ "\$1" = listpids ] && exit 1
+exec "$TMPD/scontrol.ok" "\$@"
+EOF
+    chmod +x "$TMPD/scontrol"
+    monitor
+    ! grep -q outside-slurm "$TMPD/run/alerts/sess-a.jsonl"
+}
+
+@test "a missing scontrol does not crash the monitor" {
+    monitor _GPU_MON_SCONTROL="$TMPD/nonexistent"
+    python3 -c 'import json, sys; assert json.load(open(sys.argv[1]))["slurm"] is False' "$TMPD/run/status.json"
 }
 
 @test "an agy job alerts its root conversation, even from a subagent" {
-    env -u CLAUDE_CODE_SESSION_ID ANTIGRAVITY_ROOT_CONVERSATION_ID=conv-root ANTIGRAVITY_CONVERSATION_ID=conv-sub \
-        flock "$TMPD/locks/gpu0" sleep 300 3>&- &
-    pids+=($!)
-    while flock -n "$TMPD/locks/gpu0" true; do sleep 0.05; done
+    job 7 0 "" ANTIGRAVITY_ROOT_CONVERSATION_ID=conv-root ANTIGRAVITY_CONVERSATION_ID=conv-sub
     monitor
     [ "$(kinds "$TMPD/run/alerts/conv-root.jsonl")" = "idle:0" ]
     [ ! -e "$TMPD/run/alerts/conv-sub.jsonl" ]
 }
 
 @test "a job outside any session goes to the unowned log" {
-    hold 0 ""
+    job 7 0 ""
     monitor
     [ "$(kinds "$TMPD/run/alerts/_unowned.jsonl")" = "idle:0" ]
 }
@@ -152,16 +252,14 @@ EOF
 }
 
 @test "the agy hook injects each alert once, to the main agent only" {
-    env -u CLAUDE_CODE_SESSION_ID ANTIGRAVITY_ROOT_CONVERSATION_ID=conv-root flock "$TMPD/locks/gpu0" sleep 300 3>&- &
-    pids+=($!)
-    while flock -n "$TMPD/locks/gpu0" true; do sleep 0.05; done
+    job 7 0 "" ANTIGRAVITY_ROOT_CONVERSATION_ID=conv-root
     monitor
     run hook agy '{"conversationId": "conv-sub", "hookEventName": "PreInvocation"}'
     [ "$output" = "{}" ]
     run hook agy '{"conversationId": "conv-root", "hookEventName": "PreInvocation"}'
     python3 -c 'import json, sys
 (step,) = json.loads(sys.argv[1])["injectSteps"]
-assert step["systemMessage"]["systemMessage"].startswith("gpu-lock-monitor: your job holds"), step' "$output"
+assert step["systemMessage"]["systemMessage"].startswith("gpu-lock-monitor: your Slurm job 7 holds"), step' "$output"
     run hook agy '{"conversationId": "conv-root"}'
     [ "$output" = "{}" ]
     run hook agy '{}'
@@ -179,12 +277,12 @@ assert step["systemMessage"]["systemMessage"].startswith("gpu-lock-monitor: your
 }
 
 @test "PostToolUse delivers each alert once, to the main agent only" {
-    hold 0 sess-a
+    job 7 0 sess-a
     monitor
     run hook PostToolUse '{"session_id": "sess-a", "agent_id": "sub1"}'
     [ -z "$output" ]
     run hook PostToolUse '{"session_id": "sess-a"}'
-    [[ $output == *'"additionalContext": "gpu-lock-monitor: your job holds'* ]]
+    [[ $output == *'"additionalContext": "gpu-lock-monitor: your Slurm job 7 holds'* ]]
     run hook PostToolUse '{"session_id": "sess-a"}'
     [ -z "$output" ]
     run hook PostToolUse '{"session_id": "sess-other"}'
@@ -192,7 +290,7 @@ assert step["systemMessage"]["systemMessage"].startswith("gpu-lock-monitor: your
 }
 
 @test "the watcher wakes the agent with exit 2 when an alert arrives" {
-    hold 0 sess-a
+    job 7 0 sess-a
     export CLAUDE_PID=$$
     hook watch '{"session_id": "sess-a"}' 2>"$TMPD/err" 3>&- &
     watcher=$!
@@ -203,7 +301,7 @@ assert step["systemMessage"]["systemMessage"].startswith("gpu-lock-monitor: your
     monitor
     wait "$watcher" && rc=0 || rc=$?
     [ "$rc" -eq 2 ]
-    grep -q 'gpu-lock-monitor: your job holds /root/.locks/gpu0' "$TMPD/err"
+    grep -q 'gpu-lock-monitor: your Slurm job 7 holds GPU 0' "$TMPD/err"
 }
 
 @test "the watcher exits when its session's claude process is gone" {
@@ -212,7 +310,7 @@ assert step["systemMessage"]["systemMessage"].startswith("gpu-lock-monitor: your
 }
 
 @test "status prints one row per card" {
-    hold 0 sess-a
+    job 7 0 sess-a
     on_card GPU-a "$last"
     monitor
     run env GPU_MON_DIR="$TMPD/run" python3 "$MON" status
