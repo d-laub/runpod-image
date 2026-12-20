@@ -26,7 +26,8 @@
 [[ -n ${SLURM_JOB_ID:-} ]] && return 0
 
 # shellcheck source=cpu-layout.sh
-source "${_CPU_LAYOUT:-/usr/local/lib/cpu-layout.sh}"
+# A missing library must not break every login: do nothing, quietly.
+source "${_CPU_LAYOUT:-/usr/local/lib/cpu-layout.sh}" 2>/dev/null || return 0
 
 _SHELL_CORES=$(cpu_shell_cores)
 

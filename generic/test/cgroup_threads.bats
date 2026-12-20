@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+bats_require_minimum_version 1.5.0
 
 # All tests source the script in a clean subshell with:
 #   - fake cgroup files written to a tmpdir
@@ -171,5 +172,13 @@ _devpod() {
     SNIPPET="source '$SCRIPT'; printf '%s|%s' \"\$OMP_NUM_THREADS\" \"\$CUDA_VISIBLE_DEVICES\""
     result=$(_devpod SLURM_JOB_ID=5 CUDA_VISIBLE_DEVICES=3 OMP_NUM_THREADS=16)
     [ "$result" = "16|3" ]
+    [ ! -e "$TMPD/taskset.log" ]
+}
+
+@test "missing cpu-layout.sh: silent no-op, no taskset, GPUs untouched" {
+    SNIPPET="source '$SCRIPT'; printf '%s|%s|%s' \"\${CUDA_VISIBLE_DEVICES-unset}\" \"\${_CGROUP_THREADS_APPLIED-unset}\" \"\${OMP_NUM_THREADS-unset}\""
+    run --separate-stderr _devpod _CPU_LAYOUT=/nonexistent
+    [ "$output" = "unset|unset|unset" ]
+    [ -z "$stderr" ]
     [ ! -e "$TMPD/taskset.log" ]
 }
