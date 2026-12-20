@@ -33,15 +33,25 @@
 # tmux/screen/zellij/aoe, editor remote servers, pagers/editors/monitors, and
 # Claude Code and agy sessions, so agents can read the pause notice and act on it.
 # Commands started after the pause (rm, dvc gc, kill) run normally; only if a
-# resource keeps falling by another STEP_PCT does the guard pause again, which
-# catches new writers (e.g. a shell loop launching more jobs).
+# tripped resource falls STEP_PCT below the most it has had since the guard last
+# paused does the guard pause again, which catches new writers (e.g. a shell
+# loop or an agent swarm launching more jobs). Measuring from that high mark,
+# not from the last pause, means space that cleanup frees isn't a budget for
+# new writers.
 #
-# Thresholds are whole percent free (headroom). Margins were sized from rates
-# measured on an rtxp6000-8x node, polled every 0.5 s:
-#   POD_GUARD_DISKS ("/:8:15 /workspace:5:8")  path:pause:resume, per disk.
+# Spared processes can still fill the disk: on 2026-12-19 an agy swarm kept
+# launching data copies through a pause until the kubelet evicted the pod. So a
+# disk can also have a critical level, just above the eviction line, where the
+# guard pauses everything except PID 1, sshd, terminal multiplexers and
+# interactive login shells (session leaders on a terminal), agents included.
+#
+# Thresholds are percent free (headroom), decimals allowed. Margins were sized
+# from rates measured on an rtxp6000-8x node, polled every 0.5 s:
+#   POD_GUARD_DISKS ("/:8:15:5.5 /workspace:5:8")  path:pause:resume[:critical],
+#       per disk.
 #       /: the kubelet evicts at 5%; the 3% gap is ~210 GiB of the 7 TiB local
 #       disk, ~50 s at the measured 4.2 GiB/s. Resuming needs ~500 GiB freed so
-#       a resumed job doesn't re-pause at once.
+#       a resumed job doesn't re-pause at once. Critical at 5.5% leaves ~38 GiB.
 #       /workspace: 5% of the 1 TiB PVC is ~50 GiB, ~11 s at 4.6 GiB/s.
 #   POD_GUARD_MEM ("7:12")  pause:resume for memory, as headroom below
 #       memory.max of the non-reclaimable part (memory.current minus page cache
@@ -49,7 +59,8 @@
 #       27 GiB/s allocation rate across 16 processes.
 #   POD_GUARD_MEM_HIGH_PCT (2)  memory.high sits this far below memory.max, as
 #       a backstop if a burst outruns the poll.
-#   POD_GUARD_STEP_PCT (1)  pause again after this much further loss.
+#   POD_GUARD_STEP_PCT (0.1)  while paused, pause again after this much loss
+#       from the high mark: ~7.7 GB of /, ~2 s at 4.2 GiB/s.
 #   POD_GUARD_INTERVAL (0.5)  seconds between checks.
 #
 # Test hooks: _POD_GUARD_CLAUDE_SETTINGS (Claude Code settings file),
@@ -61,7 +72,15 @@
 
 set -uo pipefail
 
-step_pct=${POD_GUARD_STEP_PCT:-1}
+# Percent ("5", "5.5", "0.25") to basis points.
+bp() {
+    local w=${1%%.*} f=
+    [[ $1 == *.* ]] && f=${1#*.}
+    f=${f}00
+    echo $((10#${w:-0} * 100 + 10#${f:0:2}))
+}
+
+step_bp=$(bp "${POD_GUARD_STEP_PCT:-0.1}")
 interval=${POD_GUARD_INTERVAL:-0.5}
 high_pct=${POD_GUARD_MEM_HIGH_PCT:-2}
 cgroup=${_POD_GUARD_CGROUP:-/sys/fs/cgroup}
@@ -77,15 +96,22 @@ spared_comm='^(bash|sh|dash|zsh|fish|sshd|sshd-session|tmux.*|screen|SCREEN|zell
 # Claude Code's native binary is named by its version (~/.local/share/claude/
 # versions/2.1.340), so its comm is "2.1.340", never "claude": match the path.
 spared_exe='/\.(vscode-server|cursor-server|zed_server)/|zed-remote-server|/claude/versions/'
+# Spared even at a critical level; shells only as interactive login shells.
+critical_comm='^(sshd|sshd-session|tmux.*|screen|SCREEN|zellij)$'
+shell_comm='^(bash|sh|dash|zsh|fish)$'
 
 log() { printf 'pod-guard: %s\n' "$*"; }
 
 # Resources, as parallel arrays: "disk" with a path, or "mem".
-names=() kinds=() paths=() pause_bp=() resume_bp=()
-add() { names+=("$1") kinds+=("$2") paths+=("$3") pause_bp+=($(($4 * 100))) resume_bp+=($(($5 * 100))); }
-for spec in ${POD_GUARD_DISKS-/:8:15 /workspace:5:8}; do
-    IFS=: read -r p lo hi <<<"$spec"
-    if [[ -n ${_POD_GUARD_STAT:-} || -d $p ]]; then add "disk $p" disk "$p" "$lo" "$hi"; fi
+# critical_bp is 0 for a resource without a critical level.
+names=() kinds=() paths=() pause_bp=() resume_bp=() critical_bp=()
+add() {
+    names+=("$1") kinds+=("$2") paths+=("$3")
+    pause_bp+=("$(bp "$4")") resume_bp+=("$(bp "$5")") critical_bp+=("$(bp "${6:-0}")")
+}
+for spec in ${POD_GUARD_DISKS-/:8:15:5.5 /workspace:5:8}; do
+    IFS=: read -r p lo hi crit <<<"$spec"
+    if [[ -n ${_POD_GUARD_STAT:-} || -d $p ]]; then add "disk $p" disk "$p" "$lo" "$hi" "$crit"; fi
 done
 mem_max=$(cat "$cgroup/memory.max" 2>/dev/null) || mem_max=max
 if [[ -n ${POD_GUARD_MEM-7:12} && $mem_max != max ]]; then
@@ -204,9 +230,19 @@ candidates() {
 }
 
 spared() {
-    local pid=$1 comm exe
+    local pid=$1 comm exe stat f
     ((pid == 1 || pid == $$ || pid == PPID)) && return 0
     { comm=$(<"/proc/$pid/comm"); } 2>/dev/null || return 0
+    if ((critical)); then
+        [[ $comm =~ $critical_comm ]] && return 0
+        [[ $comm =~ $shell_comm ]] || return 1
+        # Session leader with a controlling terminal: a login shell or a
+        # multiplexer pane, not a script or an agent's command shell.
+        { stat=$(<"/proc/$pid/stat"); } 2>/dev/null || return 0
+        read -ra f <<<"${stat##*) }"
+        ((f[3] == pid && f[4] != 0))
+        return
+    fi
     [[ $comm =~ $spared_comm ]] && return 0
     exe=$(readlink "/proc/$pid/exe" 2>/dev/null)
     [[ -n $exe && $exe =~ $spared_exe ]]
@@ -277,6 +313,7 @@ advice() {
             msg+=" Memory headroom is $(pct "${hr[$i]}"): kill a paused job to free memory until $((resume_bp[i] / 100))% (biggest: $(biggest_paused))."
         fi
     done
+    ((critical)) && msg+=" Disk is below the critical level, so agents (Claude Code, agy) and their shells are paused too: clean up from an interactive login shell."
     echo "$msg"
 }
 
@@ -304,19 +341,28 @@ for i in "${!names[@]}"; do
     log "watching ${names[$i]}: pause below $((pause_bp[i] / 100))% free, resume at $((resume_bp[i] / 100))%"
 done
 
-declare -A tripped=() low=()
+# mark: the most headroom a tripped resource has had since the guard last
+# paused; falling step_bp below it pauses again.
+declare -A tripped=() mark=()
 hr=()
-paused=0 paused_at=0 nagged=0 refreshed=0 step_bp=$((step_pct * 100))
+paused=0 paused_at=0 nagged=0 refreshed=0 critical=0
 while :; do
     pause=0
     for i in "${!names[@]}"; do
         hr[i]=$(headroom_bp "$i")
-        if [[ -z ${tripped[$i]:-} ]]; then
-            ((hr[i] < pause_bp[i])) && tripped[$i]=1 low[$i]=${hr[i]} pause=1
-        elif ((hr[i] < low[$i] - step_bp)); then
-            low[$i]=${hr[i]} pause=1
+        if ((!critical && critical_bp[i] && hr[i] < critical_bp[i])); then
+            critical=1 tripped[$i]=1 pause=1
+            log "${names[$i]} below critical $(pct "${critical_bp[i]}") free: pausing agents and shells too"
+        elif [[ -z ${tripped[$i]:-} ]]; then
+            ((hr[i] < pause_bp[i])) && tripped[$i]=1 pause=1
+        elif ((hr[i] < mark[$i] - step_bp)); then
+            pause=1
         fi
+        [[ -n ${tripped[$i]:-} ]] && ((hr[i] > ${mark[$i]:--1})) && mark[$i]=${hr[i]}
     done
+    if ((pause)); then
+        for i in "${!tripped[@]}"; do mark[$i]=${hr[i]}; done
+    fi
     if ((pause)); then
         pause_work
         ((paused)) || paused_at=$(date +%s)
@@ -326,7 +372,7 @@ while :; do
         for i in "${!tripped[@]}"; do ((hr[i] >= resume_bp[i])) || ok=0; done
         if ((ok)); then
             resume_work
-            paused=0 tripped=() low=()
+            paused=0 critical=0 tripped=() mark=()
             write_status resumed "$(date +%s)" "pod-guard: resources recovered and the jobs paused at $(date -ud "@$paused_at" +%H:%M) UTC were resumed at $(date -u +%H:%M) UTC. Commands that hung or timed out during the pause may need re-running."
             broadcast "resources recovered, paused jobs resumed"
         fi

@@ -40,7 +40,9 @@ make_sleeper() {
 }
 
 # Free space as a whole percent of 10000 blocks; inodes plentiful.
-set_free() { echo "$(($1 * 100)) 10000 1000 1000" >"$TMPD/stat"; }
+set_free() { set_bp $(($1 * 100)); }
+# Free space in basis points (hundredths of a percent).
+set_bp() { echo "$1 10000 1000 1000" >"$TMPD/stat"; }
 
 # Memory: $1 = % of memory.max in use, $2 = of which page cache, $3 = shmem.
 set_mem() {
@@ -57,7 +59,7 @@ spawn_victim() {
 
 start_guard() {
     _POD_GUARD_STAT="$TMPD/stat" _POD_GUARD_PIDS="$TMPD/pids" \
-        _POD_GUARD_CGROUP="$CG" POD_GUARD_DISKS="/:8:15" \
+        _POD_GUARD_CGROUP="$CG" POD_GUARD_DISKS="${DISKS-/:8:15:5.5}" \
         POD_GUARD_STATUS="$TMPD/run/status" _POD_GUARD_CLAUDE_SETTINGS="$TMPD/claude/settings.json" \
         _POD_GUARD_AGY_HOOKS="$TMPD/gemini/hooks.json" POD_GUARD_INTERVAL=0.1 bash "$SCRIPT" >"$TMPD/log" 2>&1 3>&- &
     GUARD=$!
@@ -122,6 +124,67 @@ wait_state() {
     wait_state "$late" T
 }
 
+@test "a 0.1% further drop pauses a late process again" {
+    start_guard
+    set_bp 700
+    sleep 0.3
+    late=$(spawn_victim)
+    set_bp 695
+    sleep 0.5
+    [ "$(state "$late")" = S ]
+    set_bp 689
+    wait_state "$late" T
+}
+
+@test "space freed during a pause isn't a budget for new writers" {
+    start_guard
+    set_free 7
+    sleep 0.3
+    set_free 12 # cleanup, still below resume
+    sleep 0.3
+    late=$(spawn_victim)
+    set_bp 1185
+    wait_state "$late" T
+}
+
+@test "below critical: spared agents and scripts paused too, resumed after" {
+    mkdir "$TMPD/spared"
+    pids=()
+    for c in agy bash; do
+        make_sleeper "$TMPD/spared/$c"
+        setsid "$TMPD/spared/$c" 1000 >/dev/null 2>&1 3>&- </dev/null &
+        pids+=($!)
+        echo "$!" >>"$TMPD/pids"
+    done
+    start_guard
+    set_free 6
+    sleep 0.5
+    st=$(for p in "${pids[@]}"; do state "$p"; done | tr -d '\n')
+    [ "$st" = SS ]
+    set_bp 549
+    for p in "${pids[@]}"; do wait_state "$p" T; done
+    grep -q "below critical" "$TMPD/log"
+    grep -q "agents (Claude Code, agy)" "$TMPD/run/status"
+    set_free 15
+    for p in "${pids[@]}"; do wait_state "$p" S; done
+}
+
+@test "no critical level: spared agents stay running at any level" {
+    DISKS="/:8:15"
+    mkdir "$TMPD/spared"
+    make_sleeper "$TMPD/spared/agy"
+    "$TMPD/spared/agy" 1000 >/dev/null 2>&1 3>&- &
+    a=$!
+    echo "$a" >>"$TMPD/pids"
+    v=$(spawn_victim)
+    start_guard
+    set_free 1
+    wait_state "$v" T
+    st=$(state "$a")
+    kill "$a"
+    [ "$st" = S ]
+}
+
 @test "spared comm (bash) is never paused" {
     mkdir "$TMPD/spared"
     make_sleeper "$TMPD/spared/bash"
@@ -129,7 +192,7 @@ wait_state() {
     sh_pid=$!
     echo "$sh_pid" >>"$TMPD/pids"
     start_guard
-    set_free 1
+    set_free 6
     sleep 0.5
     st=$(state "$sh_pid")
     kill "$sh_pid"
@@ -147,7 +210,7 @@ wait_state() {
     done
     v=$(spawn_victim)
     start_guard
-    set_free 1
+    set_free 6
     wait_state "$v" T
     st=$(for p in "${pids[@]}"; do state "$p"; done | tr -d '\n')
     kill "${pids[@]}"
@@ -165,7 +228,7 @@ wait_state() {
     echo "$c_pid" >>"$TMPD/pids"
     v=$(spawn_victim)
     start_guard
-    set_free 1
+    set_free 6
     wait_state "$v" T
     st=$(state "$c_pid")
     kill "$c_pid"
