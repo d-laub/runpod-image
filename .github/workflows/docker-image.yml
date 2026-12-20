@@ -55,6 +55,8 @@ jobs:
       togo_sha: ${{ steps.togo.outputs.sha }}
       build_id: ${{ steps.togo.outputs.build_id }}
       changed: ${{ steps.probe.outputs.changed }}
+      is_default: ${{ steps.branch.outputs.is_default }}
+      branch_tag: ${{ steps.branch_meta.outputs.version }}
     steps:
       - name: Image name (Docker requires lowercase)
         run: echo "IMAGE_NAME=${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
@@ -80,6 +82,34 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Decided once, from the API rather than the event payload (which does
+      # not reliably carry repository.default_branch on every trigger).
+      - name: Is this the default branch?
+        id: branch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          REF: ${{ github.ref }}
+        run: |
+          default=$(gh api "repos/${REPO}" --jq .default_branch)
+          if [ -z "$default" ]; then
+            echo "::error::could not resolve default branch"
+            exit 1
+          fi
+          if [ "$REF" = "refs/heads/${default}" ]; then
+            echo "is_default=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_default=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # The sanitised branch name, from the same action that tags the images.
+      - name: Branch tag
+        id: branch_meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ env.IMAGE_NAME }}
+          tags: type=ref,event=branch
 
       # Only the scheduled poll can be a no-op. Every other event means this
       # repo (or a human) asked for a build, so it always builds.
@@ -128,7 +158,7 @@ jobs:
           - variant: gpu
             base_image: runpod/base:1.0.3-cuda1281-ubuntu2404
             # The GPU image is the default flavor, so it alone owns bare :latest.
-            extra_tags: type=raw,value=latest,enable={{is_default_branch}}
+            extra_tags: type=raw,value=latest,enable=${{ needs.resolve.outputs.is_default }}
           - variant: cpu
             base_image: runpod/base:1.0.3-ubuntu2404
             extra_tags: ""
@@ -160,8 +190,8 @@ jobs:
           # :gpu/:cpu and build-id tags are default-branch only, so a
           # workflow_dispatch from a feature branch publishes just its own tag.
           tags: |
-            type=raw,value=${{ matrix.variant }},enable={{is_default_branch}}
-            type=raw,value=${{ matrix.variant }}-${{ needs.resolve.outputs.build_id }},enable={{is_default_branch}}
+            type=raw,value=${{ matrix.variant }},enable=${{ needs.resolve.outputs.is_default }}
+            type=raw,value=${{ matrix.variant }}-${{ needs.resolve.outputs.build_id }},enable=${{ needs.resolve.outputs.is_default }}
             type=ref,event=branch,suffix=-${{ matrix.variant }}
             ${{ matrix.extra_tags }}
 
@@ -210,18 +240,22 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Resolve generic base image
+        env:
+          EVENT: ${{ github.event_name }}
+          IS_DEFAULT: ${{ needs.resolve.outputs.is_default }}
+          VARIANT: ${{ matrix.variant }}
+          BUILD_ID: ${{ needs.resolve.outputs.build_id }}
+          BRANCH_TAG: ${{ needs.resolve.outputs.branch_tag }}
         run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
+          if [ "$EVENT" = "pull_request" ]; then
             # PRs don't push generic — build on the last main generic image.
-            echo "BASE_IMAGE=ghcr.io/${IMAGE_NAME}:${{ matrix.variant }}" >> "$GITHUB_ENV"
-          elif [ "${{ github.ref_name }}" != "${{ github.event.repository.default_branch }}" ]; then
-            # Branch builds push only their branch tag (same sanitising as
-            # docker/metadata-action's type=ref,event=branch).
-            branch=$(printf '%s' "${{ github.ref_name }}" | sed 's/[^a-zA-Z0-9._-]\+/-/g')
-            echo "BASE_IMAGE=ghcr.io/${IMAGE_NAME}:${branch}-${{ matrix.variant }}" >> "$GITHUB_ENV"
-          else
+            echo "BASE_IMAGE=ghcr.io/${IMAGE_NAME}:${VARIANT}" >> "$GITHUB_ENV"
+          elif [ "$IS_DEFAULT" = "true" ]; then
             # Immutable per-build tag the `generic` job just pushed.
-            echo "BASE_IMAGE=ghcr.io/${IMAGE_NAME}:${{ matrix.variant }}-${{ needs.resolve.outputs.build_id }}" >> "$GITHUB_ENV"
+            echo "BASE_IMAGE=ghcr.io/${IMAGE_NAME}:${VARIANT}-${BUILD_ID}" >> "$GITHUB_ENV"
+          else
+            # Branch builds push only their branch tag.
+            echo "BASE_IMAGE=ghcr.io/${IMAGE_NAME}:${BRANCH_TAG}-${VARIANT}" >> "$GITHUB_ENV"
           fi
 
       - name: Docker metadata
@@ -230,9 +264,9 @@ jobs:
         with:
           images: ghcr.io/${{ env.IMAGE_NAME }}
           tags: |
-            type=raw,value=${{ matrix.flavor }}-${{ matrix.variant }},enable={{is_default_branch}}
-            type=raw,value=${{ matrix.flavor }}-${{ matrix.variant }}-${{ needs.resolve.outputs.build_id }},enable={{is_default_branch}}
-            type=ref,event=branch,prefix=${{ matrix.flavor }}-,suffix=-${{ matrix.variant }},enable=${{ github.ref_name != github.event.repository.default_branch }}
+            type=raw,value=${{ matrix.flavor }}-${{ matrix.variant }},enable=${{ needs.resolve.outputs.is_default }}
+            type=raw,value=${{ matrix.flavor }}-${{ matrix.variant }}-${{ needs.resolve.outputs.build_id }},enable=${{ needs.resolve.outputs.is_default }}
+            type=ref,event=branch,prefix=${{ matrix.flavor }}-,suffix=-${{ matrix.variant }},enable=${{ needs.resolve.outputs.is_default == 'false' }}
 
       - name: Build and push
         uses: docker/build-push-action@v6
