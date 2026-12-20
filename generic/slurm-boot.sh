@@ -13,7 +13,8 @@
 # 2026-12-20-slurm-spike-result.md.
 #
 # Test overrides: _CPU_LAYOUT_LIB, _SLURM_SMI, _SLURM_BOOT_LOG, _SLURM_ETC,
-# _SLURM_SPOOL, _SLURM_RUN, _SLURM_MUNGE_DIR, _MEM_CGROUP_V2, _MEM_CGROUP_V1,
+# _SLURM_SPOOL, _SLURM_RUN, _SLURM_MUNGE_DIR, _SLURM_LOGDIR,
+# _SLURM_MUNGE_RUN, _SLURM_WAIT_SECONDS, _MEM_CGROUP_V2, _MEM_CGROUP_V1,
 # _MEMINFO, plus cpu-layout.sh's own.
 
 
@@ -23,7 +24,9 @@ ETC=${_SLURM_ETC:-/etc/slurm}
 SPOOL=${_SLURM_SPOOL:-/var/spool/slurm}
 RUN=${_SLURM_RUN:-/run/slurm}
 MUNGE_DIR=${_SLURM_MUNGE_DIR:-/etc/munge}
-WAIT_SECONDS=30
+WAIT_SECONDS=${_SLURM_WAIT_SECONDS:-30}
+LOGDIR=${_SLURM_LOGDIR:-/var/log/slurm}
+MUNGE_RUN=${_SLURM_MUNGE_RUN:-/run/munge}
 
 log() { echo "$(date '+%F %T') slurm-boot: $*" >> "$LOG" 2>/dev/null || true; }
 
@@ -168,14 +171,17 @@ start() {
 
     _stop_daemons
     rm -rf "$SPOOL/ctld"
-    mkdir -p "$SPOOL/ctld" "$SPOOL/d" /var/log/slurm "$RUN" /run/munge "$MUNGE_DIR" "$ETC" 2>/dev/null
+    mkdir -p "$SPOOL/ctld" "$SPOOL/d" "$LOGDIR" "$RUN" "$MUNGE_RUN" "$MUNGE_DIR" "$ETC" 2>/dev/null
 
     try render "$ETC"
     # Fresh key per pod: the one the apt package makes is public in the image.
     local key="$MUNGE_DIR/munge.key"
     rm -f "$key"
+    local old_umask
+    old_umask=$(umask); umask 077
     try dd if=/dev/urandom of="$key" bs=1 count=1024
-    try chown munge:munge "$key" /run/munge
+    umask "$old_umask"
+    try chown munge:munge "$key" "$MUNGE_RUN"
     try chmod 400 "$key"
     try su -s /bin/sh munge -c munged
     try slurmctld

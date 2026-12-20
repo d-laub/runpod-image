@@ -102,6 +102,7 @@ _start() {
         _MEMINFO="$TMPD/meminfo" _MEM_CGROUP_V2=/nonexistent _MEM_CGROUP_V1=/nonexistent \
         _SLURM_BOOT_LOG="$TMPD/log" _SLURM_ETC="$TMPD/etc" _SLURM_SPOOL="$TMPD/spool" \
         _SLURM_RUN="$TMPD/run" _SLURM_MUNGE_DIR="$TMPD/munge" \
+        _SLURM_LOGDIR="$TMPD/logdir" _SLURM_MUNGE_RUN="$TMPD/mrun" _SLURM_WAIT_SECONDS=1 \
         bash "$DIR/slurm-boot.sh" start
 }
 
@@ -115,6 +116,7 @@ _start() {
     grep -q 'CPUs=16' "$TMPD/etc/slurm.conf"
     [ "$(wc -c < "$TMPD/munge/munge.key")" -eq 1024 ]
     [ "$(cat "$TMPD/run/boot-status")" = ok ]
+    [ "$(stat -c %a "$TMPD/munge/munge.key")" = 400 ]
     [ "$(grep -v pkill "$TMPD/calls" | grep -E 'su|slurmctld|slurmd' | tr '\n' ' ')" = "su slurmctld slurmd " ]
 }
 
@@ -143,6 +145,17 @@ _start() {
         _SLURM_BOOT_LOG="$TMPD/log" _SLURM_RUN="$TMPD/run" bash "$DIR/slurm-boot.sh" start
     [ "$status" -eq 0 ]
     [ "$(cat "$TMPD/run/boot-status")" = "skipped: cannot source cpu-layout.sh" ]
+}
+
+@test "start (stubbed): empty job-core list is skipped" {
+    _start_env
+    printf 'cpu_job_cores() { :; }\n' > "$TMPD/emptylib.sh"
+    run env -i PATH="$TMPD/stub:/usr/bin:/bin" _CPU_LAYOUT_LIB="$TMPD/emptylib.sh" \
+        _SLURM_BOOT_LOG="$TMPD/log" _SLURM_RUN="$TMPD/run" _SLURM_ETC="$TMPD/etc" \
+        bash "$DIR/slurm-boot.sh" start
+    [ "$status" -eq 0 ]
+    [ "$(cat "$TMPD/run/boot-status")" = "skipped: no job cores" ]
+    [ ! -e "$TMPD/calls" ]
 }
 
 @test "RealMemory is min(cgroup limit, MemTotal)" {
