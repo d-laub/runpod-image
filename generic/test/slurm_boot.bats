@@ -98,7 +98,7 @@ _dev_sysfs() {
     export SYSFS
     _render "max 100000" "1-28,32-63,65-92,96-127"
     grep -qx 'NodeName=.* NodeAddr=127.0.0.1 CPUs=128 Sockets=2 CoresPerSocket=32 ThreadsPerCore=2 RealMemory=12288 CpuSpecList=0-9,58-63 State=UNKNOWN' "$TMPD/out/slurm.conf"
-    grep -qx 'SelectTypeParameters=CR_Core' "$TMPD/out/slurm.conf"
+    grep -qx 'SelectTypeParameters=CR_Core_Memory' "$TMPD/out/slurm.conf"
 }
 
 @test "no-SMT sysfs: node line unchanged" {
