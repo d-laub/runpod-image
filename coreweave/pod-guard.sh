@@ -71,8 +71,10 @@
 # _POD_GUARD_AGY_HOOKS (agy hooks.json),
 # _POD_GUARD_STAT (file holding `stat -f -c '%a %b %d %c'` output,
 # used for every disk), _POD_GUARD_CGROUP (cgroup directory, default
-# /sys/fs/cgroup) and _POD_GUARD_PIDS (file listing the only PIDs that may be
-# paused, so tests can't freeze the host).
+# /sys/fs/cgroup), _POD_GUARD_PIDS (file listing the only PIDs that may be
+# paused, so tests can't freeze the host) and _POD_GUARD_TTYS (file listing the
+# only terminals to message, so tests run on a live pod don't send its users
+# false alarms).
 
 set -uo pipefail
 
@@ -287,6 +289,10 @@ biggest_paused() {
 # Terminals whose foreground process is a shell, i.e. sitting at a prompt.
 shell_ttys() {
     local d stat f tty
+    if [[ -n ${_POD_GUARD_TTYS:-} ]]; then
+        cat "$_POD_GUARD_TTYS"
+        return
+    fi
     for d in /proc/[0-9]*; do
         { stat=$(<"$d/stat"); } 2>/dev/null || continue
         # tty_nr and tpgid: the foreground group leader of a terminal.

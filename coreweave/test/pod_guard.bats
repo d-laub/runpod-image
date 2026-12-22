@@ -4,8 +4,9 @@
 bats_require_minimum_version 1.5.0
 
 # Runs the guard against a fake filesystem (_POD_GUARD_STAT), a fake cgroup
-# (_POD_GUARD_CGROUP) and a fixed PID list (_POD_GUARD_PIDS), so it can only
-# ever pause the test's own victims. Linux only: the guard reads /proc.
+# (_POD_GUARD_CGROUP), a fixed PID list (_POD_GUARD_PIDS) and a fixed terminal
+# list (_POD_GUARD_TTYS), so it can only ever pause the test's own victims and
+# never messages a real terminal. Linux only: the guard reads /proc.
 
 SCRIPT="$(cd "$(dirname "$BATS_TEST_FILENAME")/.." && pwd)/pod-guard.sh"
 HOOK="${SCRIPT%/*}/claude-hook.sh"
@@ -18,6 +19,7 @@ setup() {
     mkfifo "$TMPD/fifo"
     make_sleeper "$TMPD/victim"
     : >"$TMPD/pids"
+    echo "$TMPD/tty" >"$TMPD/ttys"
     set_free 50
     CG="$TMPD/cgroup"
     mkdir "$CG"
@@ -59,7 +61,7 @@ spawn_victim() {
 
 start_guard() {
     _POD_GUARD_STAT="$TMPD/stat" _POD_GUARD_PIDS="$TMPD/pids" \
-        _POD_GUARD_CGROUP="$CG" POD_GUARD_DISKS="${DISKS-/:8:15:5.5}" \
+        _POD_GUARD_TTYS="$TMPD/ttys" _POD_GUARD_CGROUP="$CG" POD_GUARD_DISKS="${DISKS-/:8:15:5.5}" \
         POD_GUARD_STATUS="$TMPD/run/status" _POD_GUARD_CLAUDE_SETTINGS="$TMPD/claude/settings.json" \
         _POD_GUARD_AGY_HOOKS="$TMPD/gemini/hooks.json" POD_GUARD_INTERVAL=0.1 bash "$SCRIPT" >"$TMPD/log" 2>&1 3>&- &
     GUARD=$!
@@ -134,6 +136,14 @@ wait_grep() {
     [ "$(state "$late")" = S ]
     set_free 5
     wait_state "$late" T
+}
+
+@test "a pause messages the listed terminals only" {
+    v=$(spawn_victim)
+    start_guard
+    set_free 7
+    wait_state "$v" T
+    wait_grep "pod-guard: 1 job(s) PAUSED.*disk / is at 7.00% free" "$TMPD/tty"
 }
 
 @test "a 0.1% further drop pauses a late process again" {
