@@ -5,7 +5,7 @@ DIR="$(cd "$(dirname "$BATS_TEST_FILENAME")/.." && pwd)"
 setup() {
     TMPD="$(mktemp -d)"
     mkdir -p "$TMPD/bin"
-    printf 'MemTotal:       1048576 kB\n' > "$TMPD/meminfo"
+    printf 'MemTotal:       16777216 kB\n' > "$TMPD/meminfo"
 }
 
 teardown() {
@@ -39,14 +39,14 @@ _render() {
         _CGROUP_V1_QUOTA=/nonexistent _CGROUP_V1_PERIOD=/nonexistent \
         _SLURM_SMI="${3:-$TMPD/bin/missing}" _CPU_SNAPSHOT=/nonexistent _CPU_SYSFS="${SYSFS:-/nonexistent}" \
         _MEMINFO="$TMPD/meminfo" _MEM_CGROUP_V2="${MEM_V2:-/nonexistent}" \
-        _MEM_CGROUP_V1=/nonexistent _SLURM_BOOT_LOG="$TMPD/log" \
+        _MEM_CGROUP_V1=/nonexistent _SLURM_BOOT_LOG="$TMPD/log" _SLURM_RUN="$TMPD/run" \
         bash "$DIR/slurm-boot.sh" render "$TMPD/out"
 }
 
 @test "dev pod layout with 8 GPUs" {
     _stub_smi 0 1 2 3 4 5 6 7
     _render "max 100000" "1-28,32-63,65-92,96-127" "$TMPD/bin/nvidia-smi"
-    grep -qx 'NodeName=.* NodeAddr=127.0.0.1 CPUs=128 RealMemory=1024 CpuSpecList=0-8,29-31,64,93-95 Gres=gpu:8 State=UNKNOWN' "$TMPD/out/slurm.conf"
+    grep -qx 'NodeName=.* NodeAddr=127.0.0.1 CPUs=128 RealMemory=12288 CpuSpecList=0-8,29-31,64,93-95 Gres=gpu:8 State=UNKNOWN' "$TMPD/out/slurm.conf"
     grep -qx "SlurmctldHost=$(hostname -s)(127.0.0.1)" "$TMPD/out/slurm.conf"
     grep -qx 'ReturnToService=2' "$TMPD/out/slurm.conf"
     grep -qx 'MinJobAge=86400' "$TMPD/out/slurm.conf"
@@ -73,13 +73,13 @@ _render() {
 
 @test "8-core quota on 64-core host: no spec cores" {
     _render "800000 100000" "0-63"
-    grep -qx 'NodeName=.* NodeAddr=127.0.0.1 CPUs=8 RealMemory=1024 State=UNKNOWN' "$TMPD/out/slurm.conf"
+    grep -qx 'NodeName=.* NodeAddr=127.0.0.1 CPUs=8 RealMemory=12288 State=UNKNOWN' "$TMPD/out/slurm.conf"
     ! grep -q CpuSpecList "$TMPD/out/slurm.conf"
 }
 
 @test "sparse cpuset below split threshold: spec = ids outside the cpuset" {
     _render "max 100000" "1-3,5-7,9-12"
-    grep -qx 'NodeName=.* NodeAddr=127.0.0.1 CPUs=13 RealMemory=1024 CpuSpecList=0,4,8 State=UNKNOWN' "$TMPD/out/slurm.conf"
+    grep -qx 'NodeName=.* NodeAddr=127.0.0.1 CPUs=13 RealMemory=12288 CpuSpecList=0,4,8 State=UNKNOWN' "$TMPD/out/slurm.conf"
 }
 
 # Fake sysfs: 2 sockets x 32 cores x 2 threads, siblings n and n+64.
@@ -97,8 +97,8 @@ _dev_sysfs() {
     _dev_sysfs
     export SYSFS
     _render "max 100000" "1-28,32-63,65-92,96-127"
-    grep -qx 'NodeName=.* NodeAddr=127.0.0.1 CPUs=128 Sockets=2 CoresPerSocket=32 ThreadsPerCore=2 RealMemory=1024 CpuSpecList=0-9,58-63 State=UNKNOWN' "$TMPD/out/slurm.conf"
-    grep -qx 'SelectTypeParameters=CR_Core' "$TMPD/out/slurm.conf"
+    grep -qx 'NodeName=.* NodeAddr=127.0.0.1 CPUs=128 Sockets=2 CoresPerSocket=32 ThreadsPerCore=2 RealMemory=12288 CpuSpecList=0-9,58-63 State=UNKNOWN' "$TMPD/out/slurm.conf"
+    grep -qx 'SelectTypeParameters=CR_Core_Memory' "$TMPD/out/slurm.conf"
 }
 
 @test "no-SMT sysfs: node line unchanged" {
@@ -111,7 +111,7 @@ _dev_sysfs() {
     SYSFS="$TMPD/sys"
     export SYSFS
     _render "max 100000" "1-28,32-63"
-    grep -qx 'NodeName=.* NodeAddr=127.0.0.1 CPUs=64 RealMemory=1024 CpuSpecList=0-8,29-31 State=UNKNOWN' "$TMPD/out/slurm.conf"
+    grep -qx 'NodeName=.* NodeAddr=127.0.0.1 CPUs=64 RealMemory=12288 CpuSpecList=0-8,29-31 State=UNKNOWN' "$TMPD/out/slurm.conf"
 }
 
 @test "cli_filter.lua written; CliFilterPlugins and InactiveLimit set" {
@@ -216,10 +216,10 @@ _start() {
 @test "RealMemory is min(cgroup limit, MemTotal)" {
     echo 536870912 > "$TMPD/memmax"
     MEM_V2="$TMPD/memmax" _render "max 100000" "0-15"
-    grep -q 'RealMemory=512' "$TMPD/out/slurm.conf"
+    grep -q 'RealMemory=256' "$TMPD/out/slurm.conf"
     echo max > "$TMPD/memmax"
     MEM_V2="$TMPD/memmax" _render "max 100000" "0-15"
-    grep -q 'RealMemory=1024' "$TMPD/out/slurm.conf"
+    grep -q 'RealMemory=12288' "$TMPD/out/slurm.conf"
 }
 
 @test "warns when fewer GPU minors parse than nvidia-smi -L lists" {
@@ -240,10 +240,10 @@ _prolog() {
     run _prolog "3-4" SLURM_CPUS_PER_TASK=16
     [ "$status" -eq 0 ]
     [ "${lines[1]}" = "export OMP_NUM_THREADS=16" ]
-    [ "${#lines[@]}" -eq 14 ]
+    [ "${#lines[@]}" -eq 15 ]
     [ "${lines[0]}" = "export CUDA_DEVICE_ORDER=PCI_BUS_ID" ]
-    [ "${lines[13]}" = "export CUDA_VISIBLE_DEVICES=" ]
-    [ -z "$(printf '%s\n' "${lines[@]:1:12}" | grep -v '^export [A-Z_]*=16$')" ]
+    [ "${lines[14]}" = "export CUDA_VISIBLE_DEVICES=" ]
+    [ -z "$(printf '%s\n' "${lines[@]:1:13}" | grep -v '^export [A-Z_]*=16$')" ]
 }
 
 @test "prolog empties CUDA_VISIBLE_DEVICES for a job with no GPU, whatever the submitter had" {
@@ -267,4 +267,63 @@ _prolog() {
 @test "prolog without SLURM_CPUS_PER_TASK counts its own affinity" {
     run _prolog "3,5-7"
     [ "${lines[1]}" = "export OMP_NUM_THREADS=4" ]
+}
+
+# Usage: _mem_node <MiB>
+_mem_node() { printf 'MemTotal: %d kB\n' $(( $1 * 1024 )) > "$TMPD/meminfo"; }
+
+_mem_config() { cat "${1:-$TMPD/out}/mem-config"; }
+
+@test "memory: dev pod" {
+    _mem_node 921600
+    _render "max 100000" "1-28,32-63,65-92,96-127"
+    grep -qx 'SelectTypeParameters=CR_Core_Memory' "$TMPD/out/slurm.conf"
+    grep -q ' RealMemory=829440 ' "$TMPD/out/slurm.conf"
+    grep -qx 'DefMemPerCPU=7405' "$TMPD/out/slurm.conf"
+    [ "$(_mem_config)" = "$(printf 'reserve_mib=92160\npool_mib=829440\ndef_mem_per_cpu_mib=7405')" ]
+}
+
+@test "memory: start installs mem-config mode 644 and leaves no temp file" {
+    _mem_node 16384
+    _start_env
+    printf 'Name:\tinit\nCpus_allowed_list:\t0-3\n' > "$TMPD/status"
+    run _start
+    [ "$(stat -c %a "$TMPD/run/mem-config")" = 644 ]
+    [ -z "$(ls "$TMPD/run" | grep tmp)" ]
+}
+
+@test "memory: render does not touch the live mem-config" {
+    mkdir -p "$TMPD/run"
+    echo live > "$TMPD/run/mem-config"
+    _mem_node 16384
+    _render "max 100000" "0-3"
+    [ "$(cat "$TMPD/run/mem-config")" = live ]
+    [ -f "$TMPD/out/mem-config" ]
+}
+
+@test "memory: a very small DefMemPerCPU is logged" {
+    _mem_node 4
+    _render "max 100000" "0-3"
+    grep -q 'warning: DefMemPerCPU is only 1 MiB' "$TMPD/log"
+}
+
+@test "memory: small pod floor" {
+    _mem_node 16384
+    _render "max 100000" "0-3"
+    grep -q ' RealMemory=12288 ' "$TMPD/out/slurm.conf"
+    grep -qx 'DefMemPerCPU=3072' "$TMPD/out/slurm.conf"
+    [ "$(_mem_config)" = "$(printf 'reserve_mib=4096\npool_mib=12288\ndef_mem_per_cpu_mib=3072')" ]
+}
+
+@test "memory: tiny pod" {
+    _mem_node 4096
+    _start_env
+    printf 'Name:\tinit\nCpus_allowed_list:\t0-3\n' > "$TMPD/status"
+    run _start
+    [ "$status" -eq 0 ]
+    [ "$(cat "$TMPD/run/boot-status")" = ok ]
+    grep -q ' RealMemory=2048 ' "$TMPD/etc/slurm.conf"
+    grep -qx 'DefMemPerCPU=512' "$TMPD/etc/slurm.conf"
+    [ "$(_mem_config "$TMPD/run")" = "$(printf 'reserve_mib=2048\npool_mib=2048\ndef_mem_per_cpu_mib=512')" ]
+    grep -q 'small memory' "$TMPD/log"
 }

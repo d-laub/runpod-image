@@ -72,7 +72,7 @@ _layout() {
 
 @test "cpu_export_threads exports every thread var" {
     run _layout "max 100000" "0-3" \
-        'cpu_export_threads 5; [ "${#CPU_THREAD_VARS[@]}" = 12 ]; bash -c "echo \$OMP_NUM_THREADS \$JULIA_NUM_THREADS"'
+        'cpu_export_threads 5; [ "${#CPU_THREAD_VARS[@]}" = 13 ]; bash -c "echo \$OMP_NUM_THREADS \$JULIA_NUM_THREADS"'
     [ "$status" -eq 0 ]
     [ "$output" = "5 5" ]
 }
