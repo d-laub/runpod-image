@@ -240,10 +240,10 @@ _prolog() {
     run _prolog "3-4" SLURM_CPUS_PER_TASK=16
     [ "$status" -eq 0 ]
     [ "${lines[1]}" = "export OMP_NUM_THREADS=16" ]
-    [ "${#lines[@]}" -eq 14 ]
+    [ "${#lines[@]}" -eq 15 ]
     [ "${lines[0]}" = "export CUDA_DEVICE_ORDER=PCI_BUS_ID" ]
-    [ "${lines[13]}" = "export CUDA_VISIBLE_DEVICES=" ]
-    [ -z "$(printf '%s\n' "${lines[@]:1:12}" | grep -v '^export [A-Z_]*=16$')" ]
+    [ "${lines[14]}" = "export CUDA_VISIBLE_DEVICES=" ]
+    [ -z "$(printf '%s\n' "${lines[@]:1:13}" | grep -v '^export [A-Z_]*=16$')" ]
 }
 
 @test "prolog empties CUDA_VISIBLE_DEVICES for a job with no GPU, whatever the submitter had" {
