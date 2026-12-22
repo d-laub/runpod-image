@@ -92,8 +92,10 @@ Tell the user what you changed.
 
 ## A job is pending
 
-`squeue -o '%i %T %C %m %b %R'` shows the reason. `Resources`: its request does
-not fit what is free; compare with `scontrol show node`. Shrink the request if
+`squeue -o '%i %T %C %m %b %R'` shows the reason. `None` (usual for
+`sbatch` jobs here) or `Resources`: its request does not fit what is free, or
+it waits behind earlier jobs; compare with `scontrol show node`. `InvalidAccount`
+(older images) is false: read it as `None`. Shrink the request if
 it asked for more than it needs, or tell the user which jobs hold what. A GPU
 showing 0% in `nvidia-smi` is still not yours to use: run on it only through a
 job that Slurm gave it to.

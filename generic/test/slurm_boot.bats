@@ -50,7 +50,7 @@ _render() {
     grep -qx "SlurmctldHost=$(hostname -s)(127.0.0.1)" "$TMPD/out/slurm.conf"
     grep -qx 'ReturnToService=2' "$TMPD/out/slurm.conf"
     grep -qx 'MinJobAge=86400' "$TMPD/out/slurm.conf"
-    grep -qx 'SchedulerParameters=bf_interval=1' "$TMPD/out/slurm.conf"
+    grep -qx 'SchedulerParameters=bf_interval=1,sched_interval=-1' "$TMPD/out/slurm.conf"
     grep -qx 'GresTypes=gpu' "$TMPD/out/slurm.conf"
     grep -qx 'TaskProlog=/usr/local/lib/slurm-task-prolog.sh' "$TMPD/out/slurm.conf"
     grep -qx 'TaskPlugin=task/affinity' "$TMPD/out/slurm.conf"
