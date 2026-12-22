@@ -1,18 +1,21 @@
 #!/usr/bin/env bash
 # Single-node Slurm at pod boot.
 #
-#   slurm-boot render <outdir>   write slurm.conf, gres.conf, cgroup.conf only
+#   slurm-boot render <outdir>   write slurm.conf, gres.conf, cgroup.conf,
+#                                cli_filter.lua only
 #   slurm-boot start             render to /etc/slurm, (re)start munged,
 #                                slurmctld, slurmd; always exits 0
 #
 # Core IDs come from cpu-layout.sh (PID 1's Cpus_allowed_list), never 0..N-1.
-# Slurm's abstract CPU IDs equal machine IDs under config_overrides, so CPUs is
-# the highest job core ID + 1 and every ID below that which is not a job core
-# (cores outside our cpuset, and the shell-only cores) goes in CpuSpecList.
-# Slurm then never allocates them. Measured in docs/superpowers/plans/
+# Slurm's abstract CPU IDs equal machine IDs only without SMT. With SMT they
+# follow the sysfs topology (cpu-layout.sh cpu_smt_layout) and the node is
+# declared with Sockets/CoresPerSocket/ThreadsPerCore so jobs get whole cores.
+# Every abstract ID that is not a job core (outside our cpuset, or shell-only)
+# goes in CpuSpecList, so Slurm never allocates it. Without SMT, CPUs is the
+# highest job core ID + 1. Measured in docs/superpowers/plans/
 # 2026-12-20-slurm-spike-result.md.
 #
-# Test overrides: _CPU_LAYOUT_LIB, _SLURM_SMI, _SLURM_BOOT_LOG, _SLURM_ETC,
+# Test overrides: _CPU_LAYOUT_LIB, _CPU_SYSFS, _SLURM_SMI, _SLURM_BOOT_LOG, _SLURM_ETC,
 # _SLURM_SPOOL, _SLURM_RUN, _SLURM_MUNGE_DIR, _SLURM_LOGDIR,
 # _SLURM_MUNGE_RUN, _SLURM_WAIT_SECONDS, _MEM_CGROUP_V2, _MEM_CGROUP_V1,
 # _MEMINFO, plus cpu-layout.sh's own.
@@ -68,18 +71,28 @@ _mem_mib() {
 }
 
 render() {
-    local out=$1 host jobs maxid1 spec="" id g
+    local out=$1 host jobs maxid1 spec="" id g s c h
     host=$(hostname -s)
     jobs=$(cpu_job_cores)
     [[ -n $jobs ]] || { log "no job cores"; return 1; }
     mkdir -p "$out"
 
-    # IDs in 0..maxid1-1 that are not job cores.
+    # Abstract CPU IDs that are not job cores go in CpuSpecList. With SMT the
+    # abstract IDs follow the sysfs topology; otherwise they equal machine IDs
+    # and CPUs is the highest job core ID + 1.
     local -A is_job=()
+    local layout shape="" abs=()
     while read -r id; do is_job[$id]=1; done < <(_cpu_expand "$jobs")
-    maxid1=$(( $(_cpu_expand "$jobs" | tail -n1) + 1 ))
+    if layout=$(cpu_smt_layout "$jobs"); then
+        read -r s c h <<< "${layout%%$'\n'*}"
+        shape=" Sockets=$s CoresPerSocket=$c ThreadsPerCore=$h"
+        mapfile -t abs < <(tail -n +2 <<< "$layout")
+    else
+        mapfile -t abs < <(seq 0 "$(_cpu_expand "$jobs" | tail -n1)")
+    fi
+    maxid1=${#abs[@]}
     spec=$(for (( id = 0; id < maxid1; id++ )); do
-        [[ -n ${is_job[$id]:-} ]] || echo "$id"
+        [[ -n ${is_job[${abs[id]}]:-} ]] || echo "$id"
     done | _cpu_compress)
 
     local minors
@@ -124,14 +137,31 @@ ReturnToService=2
 # Keep finished jobs for a day so scontrol show job still has their ExitCode.
 MinJobAge=86400
 TaskProlog=$SLURM_PROLOG
+# A SIGKILLed srun otherwise leaves its allocation (GPUs included) held forever.
+InactiveLimit=60
+# Whole-core allocation makes a bare srun -c 1 start one task per thread; the
+# filter pins ntasks to 1 unless the user asked for more.
+CliFilterPlugins=cli_filter/lua
 CONF
         (( g > 0 )) && echo "GresTypes=gpu"
-        local node="NodeName=$host NodeAddr=127.0.0.1 CPUs=$maxid1 RealMemory=$(_mem_mib)"
+        local node="NodeName=$host NodeAddr=127.0.0.1 CPUs=$maxid1$shape RealMemory=$(_mem_mib)"
         [[ -n $spec ]] && node+=" CpuSpecList=$spec"
         (( g > 0 )) && node+=" Gres=gpu:$g"
         echo "$node State=UNKNOWN"
         echo "PartitionName=main Nodes=$host Default=YES MaxTime=INFINITE State=UP"
     } > "$out/slurm.conf"
+
+    cat > "$out/cli_filter.lua" <<'LUA'
+-- With whole-core allocation, srun -c 1 alone starts one task per thread of the core.
+function slurm_cli_pre_submit(options, pack_offset)
+  if options["cpus-per-task"] == "1" and options["ntasks"] == "1" then
+    options["ntasks"] = "1"
+  end
+  return slurm.SUCCESS
+end
+function slurm_cli_setup_defaults(options, early_pass) return slurm.SUCCESS end
+function slurm_cli_post_submit(offset, job_id, step_id) return slurm.SUCCESS end
+LUA
 
     # cgroup/v2 needs systemd; v1 starts without enforcing anything.
     echo "CgroupPlugin=cgroup/v1" > "$out/cgroup.conf"

@@ -24,6 +24,7 @@ RUN apt-get update \
         ca-certificates \
         curl \
         git \
+        liblua5.1-0 \
         munge \
         rsync \
         slurm-wlm \
@@ -35,7 +36,8 @@ RUN apt-get update \
 # runs its setup_bash.sh after a minimal overlay.
 ARG DLAUB_TOGO_REF=main
 COPY setup_bash.sh /tmp/setup_bash.sh
-RUN DLAUB_TOGO_REF="${DLAUB_TOGO_REF}" bash /tmp/setup_bash.sh \
+# gh_token (optional): a GitHub token, used only to pin agent-of-empires; see setup_bash.sh.
+RUN --mount=type=secret,id=gh_token DLAUB_TOGO_REF="${DLAUB_TOGO_REF}" bash /tmp/setup_bash.sh \
     && rm /tmp/setup_bash.sh
 
 # Sets CPU affinity + thread-count env vars (core split from cpu-layout.sh) on every login shell

@@ -37,7 +37,7 @@ _render() {
         _CPU_LAYOUT_LIB="$DIR/cpu-layout.sh" \
         _CPU_STATUS="$TMPD/status" _CGROUP_V2_CPU_MAX="$TMPD/cpu.max" \
         _CGROUP_V1_QUOTA=/nonexistent _CGROUP_V1_PERIOD=/nonexistent \
-        _SLURM_SMI="${3:-$TMPD/bin/missing}" _CPU_SNAPSHOT=/nonexistent \
+        _SLURM_SMI="${3:-$TMPD/bin/missing}" _CPU_SNAPSHOT=/nonexistent _CPU_SYSFS="${SYSFS:-/nonexistent}" \
         _MEMINFO="$TMPD/meminfo" _MEM_CGROUP_V2="${MEM_V2:-/nonexistent}" \
         _MEM_CGROUP_V1=/nonexistent _SLURM_BOOT_LOG="$TMPD/log" \
         bash "$DIR/slurm-boot.sh" render "$TMPD/out"
@@ -82,6 +82,46 @@ _render() {
     grep -qx 'NodeName=.* NodeAddr=127.0.0.1 CPUs=13 RealMemory=1024 CpuSpecList=0,4,8 State=UNKNOWN' "$TMPD/out/slurm.conf"
 }
 
+# Fake sysfs: 2 sockets x 32 cores x 2 threads, siblings n and n+64.
+_dev_sysfs() {
+    local n
+    for (( n = 0; n < 128; n++ )); do
+        mkdir -p "$TMPD/sys/cpu$n/topology"
+        echo "$(( n % 64 )),$(( n % 64 + 64 ))" > "$TMPD/sys/cpu$n/topology/core_cpus_list"
+        echo $(( (n % 64) / 32 )) > "$TMPD/sys/cpu$n/topology/physical_package_id"
+    done
+    SYSFS="$TMPD/sys"
+}
+
+@test "SMT dev pod: true topology and abstract CpuSpecList" {
+    _dev_sysfs
+    export SYSFS
+    _render "max 100000" "1-28,32-63,65-92,96-127"
+    grep -qx 'NodeName=.* NodeAddr=127.0.0.1 CPUs=128 Sockets=2 CoresPerSocket=32 ThreadsPerCore=2 RealMemory=1024 CpuSpecList=0-9,58-63 State=UNKNOWN' "$TMPD/out/slurm.conf"
+    grep -qx 'SelectTypeParameters=CR_Core' "$TMPD/out/slurm.conf"
+}
+
+@test "no-SMT sysfs: node line unchanged" {
+    local n
+    for (( n = 0; n < 64; n++ )); do
+        mkdir -p "$TMPD/sys/cpu$n/topology"
+        echo "$n" > "$TMPD/sys/cpu$n/topology/core_cpus_list"
+        echo 0 > "$TMPD/sys/cpu$n/topology/physical_package_id"
+    done
+    SYSFS="$TMPD/sys"
+    export SYSFS
+    _render "max 100000" "1-28,32-63"
+    grep -qx 'NodeName=.* NodeAddr=127.0.0.1 CPUs=64 RealMemory=1024 CpuSpecList=0-8,29-31 State=UNKNOWN' "$TMPD/out/slurm.conf"
+}
+
+@test "cli_filter.lua written; CliFilterPlugins and InactiveLimit set" {
+    _render "max 100000" "0-63"
+    grep -qx 'CliFilterPlugins=cli_filter/lua' "$TMPD/out/slurm.conf"
+    grep -qx 'InactiveLimit=60' "$TMPD/out/slurm.conf"
+    grep -q 'function slurm_cli_pre_submit' "$TMPD/out/cli_filter.lua"
+    grep -q 'options\["ntasks"\] = "1"' "$TMPD/out/cli_filter.lua"
+}
+
 # Hermetic `start`: every root is redirected into $TMPD and every external
 # command is a stub that records its name in $TMPD/calls.
 _start_env() {
@@ -100,7 +140,7 @@ _start_env() {
 
 _start() {
     env -i PATH="$TMPD/stub:/usr/bin:/bin" HOME="$HOME" "$@" \
-        _CPU_LAYOUT_LIB="$DIR/cpu-layout.sh" _CPU_SNAPSHOT=/nonexistent \
+        _CPU_LAYOUT_LIB="$DIR/cpu-layout.sh" _CPU_SNAPSHOT=/nonexistent _CPU_SYSFS=/nonexistent \
         _CPU_STATUS="$TMPD/status" _CGROUP_V2_CPU_MAX="$TMPD/cpu.max" \
         _CGROUP_V1_QUOTA=/nonexistent _CGROUP_V1_PERIOD=/nonexistent \
         _MEMINFO="$TMPD/meminfo" _MEM_CGROUP_V2=/nonexistent _MEM_CGROUP_V1=/nonexistent \

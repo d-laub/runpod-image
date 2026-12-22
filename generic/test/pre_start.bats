@@ -26,7 +26,7 @@ _pre_start() {
     env -i PATH="$TMPD/bin:/usr/bin:/bin" \
         _PRE_START_SNAPSHOT="$TMPD/snapshot" _PRE_START_PROC1="$TMPD/proc1" \
         _PRE_START_BIN="$TMPD/bin" _CPU_LAYOUT_LIB="$DIR/cpu-layout.sh" \
-        _CPU_SNAPSHOT="$TMPD/snapshot" _CPU_STATUS=/nonexistent \
+        _CPU_SNAPSHOT="$TMPD/snapshot" _CPU_STATUS=/nonexistent _CPU_SYSFS=/nonexistent \
         _CGROUP_V2_CPU_MAX="$TMPD/cpu.max" \
         _CGROUP_V1_QUOTA=/nonexistent _CGROUP_V1_PERIOD=/nonexistent \
         bash -c 'echo $$ > "'"$TMPD"'/ppid"; bash "'"$DIR"'/pre_start.sh"; :'

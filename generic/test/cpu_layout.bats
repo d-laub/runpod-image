@@ -18,7 +18,7 @@ _layout() {
     echo "$1" > "$TMPD/cpu.max"
     printf 'Name:\tinit\nCpus_allowed_list:\t%s\n' "$2" > "$TMPD/status"
     env -i PATH="$PATH" HOME="$HOME" \
-        _CPU_STATUS="$TMPD/status" _CPU_SNAPSHOT="${SNAPSHOT:-/nonexistent}" \
+        _CPU_STATUS="$TMPD/status" _CPU_SNAPSHOT="${SNAPSHOT:-/nonexistent}" _CPU_SYSFS="${SYSFS:-/nonexistent}" \
         _CGROUP_V2_CPU_MAX="$TMPD/cpu.max" \
         _CGROUP_V1_QUOTA=/nonexistent _CGROUP_V1_PERIOD=/nonexistent \
         bash --norc --noprofile -c "source '$LIB'; $3"
@@ -96,5 +96,45 @@ _layout() {
 @test "empty snapshot: falls back to PID 1 status" {
     : > "$TMPD/snap"
     SNAPSHOT="$TMPD/snap" run _layout "max 100000" "1-8" 'cpu_job_cores'
+    [ "$output" = "1-8" ]
+}
+
+# Usage: _fake_sysfs <packages> <cores-per-package> <threads>  (siblings n, n+N, ...)
+_fake_sysfs() {
+    local p=$1 c=$2 t=$3 total=$(( $1 * $2 * $3 )) n core i sib
+    local half=$(( total / t ))
+    SYSFS="$TMPD/sys"
+    for (( n = 0; n < total; n++ )); do
+        core=$(( n % half ))
+        sib=$(for (( i = 0; i < t; i++ )); do echo $(( core + i * half )); done | paste -sd, -)
+        mkdir -p "$SYSFS/cpu$n/topology"
+        echo "$sib" > "$SYSFS/cpu$n/topology/core_cpus_list"
+        echo $(( core / c )) > "$SYSFS/cpu$n/topology/physical_package_id"
+    done
+}
+
+@test "SMT dev pod: shell is whole cores 1-4,65-68; job is the rest" {
+    _fake_sysfs 2 32 2
+    export SYSFS
+    run _layout "max 100000" "1-28,32-63,65-92,96-127" 'cpu_shell_cores'
+    [ "$output" = "1-4,65-68" ]
+    run _layout "max 100000" "1-28,32-63,65-92,96-127" 'cpu_job_cores'
+    [ "$output" = "5-28,32-63,69-92,96-127" ]
+    run _layout "max 100000" "1-28,32-63,65-92,96-127" 'cpu_list_count "$(cpu_job_cores)"'
+    [ "$output" = "112" ]
+}
+
+@test "SMT: thread_siblings_list is the fallback for core_cpus_list" {
+    _fake_sysfs 2 32 2
+    for f in "$TMPD"/sys/cpu*/topology/core_cpus_list; do mv "$f" "${f%core_cpus_list}thread_siblings_list"; done
+    export SYSFS
+    run _layout "max 100000" "1-28,32-63,65-92,96-127" 'cpu_shell_cores'
+    [ "$output" = "1-4,65-68" ]
+}
+
+@test "no SMT sysfs: same as without topology" {
+    _fake_sysfs 2 32 1
+    export SYSFS
+    run _layout "max 100000" "1-28,32-63,65-92,96-127" 'cpu_shell_cores'
     [ "$output" = "1-8" ]
 }

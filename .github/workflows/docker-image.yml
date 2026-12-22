@@ -194,5 +194,9 @@ jobs:
           build-args: |
             BASE_IMAGE=${{ matrix.base_image }}
             DLAUB_TOGO_REF=${{ needs.resolve.outputs.togo_sha }}
+          # Authenticates the GitHub API calls in setup_bash.sh, which hit the
+          # shared anonymous rate limit (403) on hosted runners.
+          secrets: |
+            gh_token=${{ secrets.DLAUB_ACTIONS }}
           cache-from: type=gha,scope=generic-${{ matrix.variant }}
           cache-to: type=gha,mode=max,scope=generic-${{ matrix.variant }}

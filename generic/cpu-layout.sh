@@ -25,7 +25,13 @@
 # pre_start.sh first snapshots the original list to /run/cpu-allowed-list; that
 # snapshot wins when present and non-empty.
 #
-# Test overrides: _CPU_SNAPSHOT, _CPU_STATUS, _CGROUP_V2_CPU_MAX, _CGROUP_V1_QUOTA,
+# SMT: Slurm numbers CPUs abstractly (cores ordered by socket then lowest thread
+# id, threads ascending within a core). On SMT hosts that differs from machine
+# IDs, so cpu_smt_layout reads the topology from sysfs. On SMT hosts the shell
+# cores are whole physical cores (all threads usable) so shells and jobs never
+# share a core. Without SMT or readable topology, abstract IDs = machine IDs.
+#
+# Test overrides: _CPU_SYSFS, _CPU_SNAPSHOT, _CPU_STATUS, _CGROUP_V2_CPU_MAX, _CGROUP_V1_QUOTA,
 # _CGROUP_V1_PERIOD.
 
 CPU_SHELL_CORES=8
@@ -110,12 +116,84 @@ cpu_usable_cores() {
     printf '%s\n' "${ids[@]:0:n}"
 }
 
+# Prints "pkg firstcpu sibling-list" (comma separated) per physical core, in
+# Slurm's abstract order. Nothing if sysfs topology is unreadable.
+_cpu_cores() {
+    local sysfs="${_CPU_SYSFS:-/sys/devices/system/cpu}"
+    local d n f sib first
+    for d in "$sysfs"/cpu[0-9]*; do
+        [[ -d $d/topology ]] || continue
+        n=${d##*/cpu}
+        f=$d/topology/core_cpus_list
+        [[ -r $f ]] || f=$d/topology/thread_siblings_list
+        [[ -r $f && -r $d/topology/physical_package_id ]] || continue
+        sib=$(< "$f")
+        first=${sib%%[,-]*}
+        (( first == n )) || continue
+        echo "$(< "$d/topology/physical_package_id") $first $(_cpu_expand "$sib" | paste -sd, -)"
+    done | sort -n -k1,1 -k2,2
+}
+
+# Prints the SMT shape "sockets cores-per-socket threads-per-core" on the first
+# line, then the machine CPU ID of each abstract CPU, one per line. Fails (no
+# output) without SMT, with unreadable or non-uniform topology, or if the
+# optional taskset-style list $1 names a CPU outside the topology.
+cpu_smt_layout() {
+    local pkg first sibs
+    local -a ids=()
+    local -A per_pkg=() known=()
+    local h=0 nc=0 i
+    while read -r pkg first sibs; do
+        [[ -n $pkg ]] || continue
+        local -a t=()
+        IFS=, read -ra t <<< "$sibs"
+        (( h == 0 )) && h=${#t[@]}
+        (( ${#t[@]} == h )) || return 1
+        per_pkg[$pkg]=$(( ${per_pkg[$pkg]:-0} + 1 ))
+        ids+=("${t[@]}")
+        nc=$(( nc + 1 ))
+    done < <(_cpu_cores)
+    (( h > 1 )) || return 1
+    local s=${#per_pkg[@]} c
+    c=$(( nc / s ))
+    for pkg in "${!per_pkg[@]}"; do (( per_pkg[$pkg] == c )) || return 1; done
+    if [[ -n ${1:-} ]]; then
+        for i in "${ids[@]}"; do known[$i]=1; done
+        while read -r i; do [[ -n ${known[$i]:-} ]] || return 1; done < <(_cpu_expand "$1")
+    fi
+    echo "$s $c $h"
+    printf '%s\n' "${ids[@]}"
+}
+
 # Prints the usable cores that fall in the given split (shell|job).
 _cpu_part() {
-    local ids
+    local ids layout
     mapfile -t ids < <(cpu_usable_cores)
     if (( ${#ids[@]} < CPU_SPLIT_MIN )); then
         printf '%s\n' "${ids[@]}" | _cpu_compress
+        return
+    fi
+    if layout=$(cpu_smt_layout "$(printf '%s\n' "${ids[@]}" | _cpu_compress)"); then
+        local -a abs
+        local -A usable=() shell=()
+        local id i j ok n=0 h
+        h=${layout%%$'\n'*}; h=${h##* }
+        mapfile -t abs < <(tail -n +2 <<< "$layout")
+        for id in "${ids[@]}"; do usable[$id]=1; done
+        for (( i = 0; i + h <= ${#abs[@]} && n < CPU_SHELL_CORES; i += h )); do
+            ok=1
+            for (( j = 0; j < h; j++ )); do [[ -n ${usable[${abs[i+j]}]:-} ]] || ok=0; done
+            (( ok )) || continue
+            for (( j = 0; j < h; j++ )); do shell[${abs[i+j]}]=1; done
+            n=$(( n + h ))
+        done
+        for id in "${ids[@]}"; do
+            if [[ $1 == shell ]]; then
+                [[ -n ${shell[$id]:-} ]] && echo "$id"
+            else
+                [[ -n ${shell[$id]:-} ]] || echo "$id"
+            fi
+        done | _cpu_compress
     elif [[ $1 == shell ]]; then
         printf '%s\n' "${ids[@]:0:CPU_SHELL_CORES}" | _cpu_compress
     else
