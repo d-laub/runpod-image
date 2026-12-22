@@ -2,7 +2,7 @@
 # Single-node Slurm at pod boot.
 #
 #   slurm-boot render <outdir>   write slurm.conf, gres.conf, cgroup.conf,
-#                                cli_filter.lua only
+#                                cli_filter.lua, mem-config only
 #   slurm-boot start             render to /etc/slurm, (re)start munged,
 #                                slurmctld, slurmd; always exits 0
 #
@@ -70,8 +70,23 @@ _mem_mib() {
     echo "$mib"
 }
 
+# Prints "reserve pool default" in MiB for a node of $1 MiB and $2 job CPUs.
+# The reserve is max(4 GiB, 10% of the node), or half the node when 4 GiB would
+# leave nothing. DefMemPerCPU is the pool split over the job CPUs, at least 1.
+_mem_split() {
+    local node=$1 ncpu=$2 reserve def
+    reserve=$(( node / 10 > 4096 ? node / 10 : 4096 ))
+    if (( reserve >= node )); then
+        reserve=$(( node / 2 ))
+        log "warning: small memory ($node MiB); reserving half ($reserve MiB)"
+    fi
+    def=$(( (node - reserve) / ncpu ))
+    (( def > 1 )) || log "warning: DefMemPerCPU is only $(( def > 0 ? def : 1 )) MiB ($node MiB node, $ncpu job CPUs)"
+    echo "$reserve $(( node - reserve )) $(( def > 0 ? def : 1 ))"
+}
+
 render() {
-    local out=$1 host jobs maxid1 spec="" id g s c h
+    local out=$1 host jobs maxid1 spec="" id g s c h node_mib reserve pool def
     host=$(hostname -s)
     jobs=$(cpu_job_cores)
     [[ -n $jobs ]] || { log "no job cores"; return 1; }
@@ -81,6 +96,11 @@ render() {
     # abstract IDs follow the sysfs topology; otherwise they equal machine IDs
     # and CPUs is the highest job core ID + 1.
     local -A is_job=()
+    node_mib=$(_mem_mib)
+    read -r reserve pool def < <(_mem_split "$node_mib" "$(_cpu_expand "$jobs" | wc -l)")
+    # mem-config is read by resource-monitor; start installs it into $RUN.
+    printf 'reserve_mib=%s\npool_mib=%s\ndef_mem_per_cpu_mib=%s\n' "$reserve" "$pool" "$def" > "$out/mem-config"
+
     local layout shape="" abs=()
     while read -r id; do is_job[$id]=1; done < <(_cpu_expand "$jobs")
     if layout=$(cpu_smt_layout "$jobs"); then
@@ -123,7 +143,8 @@ SlurmdLogFile=/var/log/slurm/slurmd.log
 SlurmctldPidFile=/run/slurm/slurmctld.pid
 SlurmdPidFile=/run/slurm/slurmd.pid
 SelectType=select/cons_tres
-SelectTypeParameters=CR_Core
+SelectTypeParameters=CR_Core_Memory
+DefMemPerCPU=$def
 ProctrackType=proctrack/linuxproc
 TaskPlugin=task/affinity
 TaskPluginParam=None
@@ -144,7 +165,7 @@ InactiveLimit=60
 CliFilterPlugins=cli_filter/lua
 CONF
         (( g > 0 )) && echo "GresTypes=gpu"
-        local node="NodeName=$host NodeAddr=127.0.0.1 CPUs=$maxid1$shape RealMemory=$(_mem_mib)"
+        local node="NodeName=$host NodeAddr=127.0.0.1 CPUs=$maxid1$shape RealMemory=$pool"
         [[ -n $spec ]] && node+=" CpuSpecList=$spec"
         (( g > 0 )) && node+=" Gres=gpu:$g"
         echo "$node State=UNKNOWN"
@@ -211,6 +232,10 @@ start() {
     mkdir -p "$SPOOL/ctld" "$SPOOL/d" "$LOGDIR" "$RUN" "$MUNGE_RUN" "$MUNGE_DIR" "$ETC" 2>/dev/null
 
     try render "$ETC"
+    # Atomic: resource-monitor never sees a partial file.
+    local mc="$RUN/mem-config"
+    { cp "$ETC/mem-config" "$mc.tmp.$$" && chmod 644 "$mc.tmp.$$" && mv -f "$mc.tmp.$$" "$mc"; } 2>/dev/null \
+        || { rm -f "$mc.tmp.$$" 2>/dev/null; log "warning: cannot write mem-config"; }
     # Fresh key per pod: the one the apt package makes is public in the image.
     local key="$MUNGE_DIR/munge.key"
     rm -f "$key"

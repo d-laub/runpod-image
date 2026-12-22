@@ -1,21 +1,21 @@
 #!/usr/bin/env bash
-# Claude Code and Antigravity CLI (agy) hook: delivers gpu-lock-monitor alerts
-# (a Slurm GPU job of this session on an underused card, or a card used
-# outside Slurm) into the session that owns the job. gpu-lock-monitor
+# Claude Code and Antigravity CLI (agy) hook: delivers resource-monitor alerts
+# (GPU, CPU and memory alerts for a Slurm job of this session, or a GPU used
+# outside Slurm) into the session that owns the job. resource-monitor
 # installs it in ~/.claude/settings.json and ~/.gemini/config/hooks.json for
 # every session on the pod.
 #
-#   gpu-lock-hook.sh watch        async hook with asyncRewake, on SessionStart and
-#                                 PreToolUse(Bash): waits in the background and
-#                                 wakes the agent when an alert arrives, so an agent
-#                                 idling while its job runs still hears about it.
-#                                 One watcher per session; after it fires, the
-#                                 next Bash call arms a new one.
-#   gpu-lock-hook.sh PostToolUse  adds undelivered alerts to the model's context.
-#   gpu-lock-hook.sh agy          agy PreInvocation hook: injects undelivered
-#                                 alerts as a system message before the model
-#                                 call. agy hooks are synchronous, so an idle agy
-#                                 agent hears when its user next writes.
+#   resource-monitor-hook.sh watch        async hook with asyncRewake, on SessionStart and
+#                                         PreToolUse(Bash): waits in the background and
+#                                         wakes the agent when an alert arrives, so an
+#                                         agent idling while its job runs still hears
+#                                         about it. One watcher per session; after it
+#                                         fires, the next Bash call arms a new one.
+#   resource-monitor-hook.sh PostToolUse  adds undelivered alerts to the model's context.
+#   resource-monitor-hook.sh agy          agy PreInvocation hook: injects undelivered
+#                                         alerts as a system message before the model
+#                                         call. agy hooks are synchronous, so an idle
+#                                         agy agent hears when its user next writes.
 #
 # Each alert is delivered once per session: both modes advance one shared byte
 # cursor into the session's alerts file under a flock. Only the main agent gets
@@ -26,8 +26,8 @@
 # Hook input JSON arrives on stdin; session_id and agent_id (Claude Code) or
 # conversationId (agy) are used.
 
-dir=${GPU_MON_DIR:-/run/gpu-lock-monitor}
-poll=${GPU_MON_WATCH_POLL:-10}
+dir=${_RES_MON_DIR:-/run/resource-monitor}
+poll=${_RES_MON_WATCH_POLL:-10}
 
 input=$(cat)
 field() { sed -n "s/.*\"$1\" *: *\"\([^\"]*\)\".*/\1/p" <<<"$input" | head -n1; }

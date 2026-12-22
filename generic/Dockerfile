@@ -75,9 +75,16 @@ COPY CLAUDE.md /root/.claude/CLAUDE.md
 # Tells the Claude Code session that owns a Slurm job when the GPU it holds sits
 # idle or underused, or when a process uses a GPU that no job holds. Started from
 # .bashrc (extend-bashrc.sh); the hook lives next to the daemon, which installs it.
-COPY gpu-lock-monitor.py gpu-lock-hook.sh /opt/gpu-lock-monitor/
-RUN chmod 0755 /opt/gpu-lock-monitor/gpu-lock-monitor.py \
-    && ln -s /opt/gpu-lock-monitor/gpu-lock-monitor.py /usr/local/bin/gpu-lock-monitor
+COPY resource-monitor.py resource-monitor-hook.sh /opt/resource-monitor/
+RUN chmod 0755 /opt/resource-monitor/resource-monitor.py \
+    && ln -s /opt/resource-monitor/resource-monitor.py /usr/local/bin/resource-monitor
+
+# Agent skill for Slurm usage, installed for Claude Code, agy and opencode. Done
+# after setup_bash.sh so dlaub-togo's setup cannot remove it.
+COPY skills/slurm /opt/skills/slurm
+RUN for d in /root/.claude/skills /root/.gemini/config/skills /root/.config/opencode/skills; do \
+        mkdir -p "$d/slurm" && cp -r /opt/skills/slurm/. "$d/slurm/"; \
+    done
 
 # SSH pubkey auth needs no special handling: HOME is the default /root, so
 # RunPod's setup_ssh writes $PUBLIC_KEY (one key per line) to /root/.ssh/
