@@ -12,7 +12,7 @@ The base `d-laub/runpod-image:latest` / `:gpu` / `:cpu`. Includes:
 - `persist-claude-logs`: at boot (`/pre_start.sh`), if a volume is mounted at `/workspace`, moves Claude chat logs (`~/.claude/projects`: transcripts + auto-memory; `~/.claude/history.jsonl`) to `/workspace/claude/` and symlinks them back, so `claude --resume` works across restarts. No volume → no-op
 - Runtime config of rclone / aws (both `r2-scratch` and default profiles) / wandb / git identity from RunPod template secrets (re-wired into `/root` on every boot)
 
-What it does **not** do: clone any project repo, pull any data. Bring your own. If you want a project-specific bootstrap (clone repo, `pixi install`, `dvc pull`, rclone-data-down), use one of the project-specific flavors (e.g. `gvf-germ-som-{gpu,cpu}`) or fork this one.
+What it does **not** do: clone any project repo, pull any data. Bring your own. If you want a project-specific bootstrap (clone repo, `pixi install`, `dvc pull`, rclone-data-down), build a project image `FROM` this one (see the top-level README).
 
 ## RunPod template secrets
 
