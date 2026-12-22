@@ -7,14 +7,14 @@ ROOT="$(cd "$(dirname "$BATS_TEST_FILENAME")/.." && pwd)"
 }
 
 @test "Dockerfile installs the skill for claude, agy and opencode" {
-    for d in /root/.claude/skills/slurm /root/.gemini/config/skills/slurm /root/.config/opencode/skills/slurm; do
+    for d in /root/.claude/skills /root/.gemini/config/skills /root/.config/opencode/skills; do
         grep -Fq "$d" "$ROOT/Dockerfile"
     done
 }
 
 @test "skill install runs after setup_bash.sh" {
     setup_line=$(grep -n 'bash /tmp/setup_bash.sh' "$ROOT/Dockerfile" | head -1 | cut -d: -f1)
-    skill_line=$(grep -n '/root/.claude/skills/slurm' "$ROOT/Dockerfile" | head -1 | cut -d: -f1)
+    skill_line=$(grep -n '/root/.claude/skills' "$ROOT/Dockerfile" | head -1 | cut -d: -f1)
     [ "$skill_line" -gt "$setup_line" ]
 }
 
