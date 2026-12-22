@@ -106,8 +106,11 @@ job that Slurm gave it to.
 
 1. Read `/run/slurm/boot-status`, `/var/log/slurm-boot.log`, `/var/log/slurm/*.log`.
 2. Tell the user what you found.
-3. `slurm-boot start` restarts the daemons, but when Slurm is half up it
-   **kills every running job**. Run it only after the user agrees.
+3. `slurm-boot recover` restarts only missing daemons (`slurmd`, `slurmctld`,
+   `munged`) without wiping state or killing running jobs; the watchdog runs it
+   automatically every 10 s. `slurm-boot start` resets everything and **kills
+   every running job** — run it only if `recover` cannot fix it and after the
+   user agrees.
 
 Until Slurm is back, **run nothing heavy in your shell**: no test suites, builds
 or data processing, however short, niced or time-boxed, and never set

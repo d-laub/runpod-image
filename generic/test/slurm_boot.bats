@@ -9,6 +9,9 @@ setup() {
 }
 
 teardown() {
+    if [[ -f "$TMPD/run/watchdog.pid" ]]; then
+        kill "$(cat "$TMPD/run/watchdog.pid")" 2>/dev/null || true
+    fi
     rm -rf "$TMPD"
 }
 
@@ -54,6 +57,7 @@ _render() {
     grep -qx 'GresTypes=gpu' "$TMPD/out/slurm.conf"
     grep -qx 'TaskProlog=/usr/local/lib/slurm-task-prolog.sh' "$TMPD/out/slurm.conf"
     grep -qx 'TaskPlugin=task/affinity' "$TMPD/out/slurm.conf"
+    grep -qx 'GetEnvTimeout=0' "$TMPD/out/slurm.conf"
     [ "$(cat "$TMPD/out/gres.conf")" = "$(for i in 0 1 2 3 4 5 6 7; do echo "Name=gpu File=/dev/nvidia$i"; done)" ]
     grep -qx 'CgroupPlugin=cgroup/v1' "$TMPD/out/cgroup.conf"
 }
@@ -147,6 +151,7 @@ _start() {
         _SLURM_BOOT_LOG="$TMPD/log" _SLURM_ETC="$TMPD/etc" _SLURM_SPOOL="$TMPD/spool" \
         _SLURM_RUN="$TMPD/run" _SLURM_MUNGE_DIR="$TMPD/munge" \
         _SLURM_LOGDIR="$TMPD/logdir" _SLURM_MUNGE_RUN="$TMPD/mrun" _SLURM_WAIT_SECONDS=1 \
+        _SLURM_WATCHDOG_TICKS=1 _SLURM_WATCHDOG_INTERVAL=60 \
         bash "$DIR/slurm-boot.sh" start
 }
 
@@ -326,4 +331,96 @@ _mem_config() { cat "${1:-$TMPD/out}/mem-config"; }
     grep -qx 'DefMemPerCPU=512' "$TMPD/etc/slurm.conf"
     [ "$(_mem_config "$TMPD/run")" = "$(printf 'reserve_mib=2048\npool_mib=2048\ndef_mem_per_cpu_mib=512')" ]
     grep -q 'small memory' "$TMPD/log"
+}
+
+_recover() {
+    env -i PATH="$TMPD/stub:/usr/bin:/bin" HOME="$HOME" "$@" \
+        _CPU_LAYOUT_LIB="$DIR/cpu-layout.sh" _CPU_SNAPSHOT=/nonexistent _CPU_SYSFS=/nonexistent \
+        _SLURM_BOOT_LOG="$TMPD/log" _SLURM_ETC="$TMPD/etc" _SLURM_SPOOL="$TMPD/spool" \
+        _SLURM_RUN="$TMPD/run" _SLURM_MUNGE_DIR="$TMPD/munge" \
+        _SLURM_LOGDIR="$TMPD/logdir" _SLURM_MUNGE_RUN="$TMPD/mrun" \
+        bash "$DIR/slurm-boot.sh" recover
+}
+
+_watchdog() {
+    env -i PATH="$TMPD/stub:/usr/bin:/bin" HOME="$HOME" "$@" \
+        _CPU_LAYOUT_LIB="$DIR/cpu-layout.sh" _CPU_SNAPSHOT=/nonexistent _CPU_SYSFS=/nonexistent \
+        _SLURM_BOOT_LOG="$TMPD/log" _SLURM_ETC="$TMPD/etc" _SLURM_SPOOL="$TMPD/spool" \
+        _SLURM_RUN="$TMPD/run" _SLURM_MUNGE_DIR="$TMPD/munge" \
+        _SLURM_LOGDIR="$TMPD/logdir" _SLURM_MUNGE_RUN="$TMPD/mrun" \
+        _SLURM_WATCHDOG_INTERVAL=0 \
+        bash "$DIR/slurm-boot.sh" watchdog
+}
+
+@test "start (stubbed): writes env_cache/root mode 644" {
+    _start_env
+    run _start
+    [ "$status" -eq 0 ]
+    [ -f "$TMPD/spool/ctld/env_cache/root" ]
+    [ "$(stat -c %a "$TMPD/spool/ctld/env_cache/root")" = 644 ]
+    grep -q '^PATH=' "$TMPD/spool/ctld/env_cache/root"
+    grep -qx 'HOME=/root' "$TMPD/spool/ctld/env_cache/root"
+}
+
+@test "recover: no-op when all daemons are running" {
+    _start_env
+    mkdir -p "$TMPD/etc"; touch "$TMPD/etc/slurm.conf"
+    printf '#!/bin/sh\nexit 0\n' > "$TMPD/stub/pgrep"
+    run _recover
+    [ "$status" -eq 0 ]
+    [ ! -e "$TMPD/calls" ]
+}
+
+@test "recover: restarts only slurmd without wiping state or killing jobs" {
+    _start_env
+    mkdir -p "$TMPD/etc" "$TMPD/spool/ctld" "$TMPD/munge"
+    touch "$TMPD/etc/slurm.conf"
+    echo state > "$TMPD/spool/ctld/job_state"
+    echo keepkey > "$TMPD/munge/munge.key"
+    # munged and slurmctld alive; slurmd dead
+    cat > "$TMPD/stub/pgrep" <<'SH'
+#!/bin/sh
+[ "$2" = "slurmd" ] && exit 1
+exit 0
+SH
+    chmod +x "$TMPD/stub/pgrep"
+    run _recover STUB_SINFO=mix
+    [ "$status" -eq 0 ]
+    [ "$(cat "$TMPD/calls")" = "slurmd" ]
+    [ "$(cat "$TMPD/spool/ctld/job_state")" = "state" ]
+    [ "$(cat "$TMPD/munge/munge.key")" = "keepkey" ]
+    [ "$(cat "$TMPD/run/boot-status")" = "ok" ]
+}
+
+@test "recover: resumes node when sinfo reports down" {
+    _start_env
+    mkdir -p "$TMPD/etc"; touch "$TMPD/etc/slurm.conf"
+    cat > "$TMPD/stub/pgrep" <<'SH'
+#!/bin/sh
+[ "$2" = "slurmd" ] && exit 1
+exit 0
+SH
+    printf '#!/bin/sh\necho "scontrol $*" >> "%s/calls"\n' "$TMPD" > "$TMPD/stub/scontrol"
+    chmod +x "$TMPD/stub/pgrep" "$TMPD/stub/scontrol"
+    run _recover STUB_SINFO="down*"
+    [ "$status" -eq 0 ]
+    grep -qx 'slurmd' "$TMPD/calls"
+    grep -q '^scontrol update NodeName=.* State=RESUME$' "$TMPD/calls"
+}
+
+@test "watchdog: recovers dead slurmd and backs off on crash loop" {
+    _start_env
+    mkdir -p "$TMPD/etc"; touch "$TMPD/etc/slurm.conf"
+    cat > "$TMPD/stub/pgrep" <<'SH'
+#!/bin/sh
+[ "$2" = "slurmd" ] && exit 1
+exit 0
+SH
+    chmod +x "$TMPD/stub/pgrep"
+    # 6 ticks with slurmd always dead -> 5 restarts then crash-loop backoff on tick 6
+    run _watchdog _SLURM_WATCHDOG_TICKS=6
+    [ "$status" -eq 0 ]
+    [ "$(grep -cx 'slurmd' "$TMPD/calls")" -eq 5 ]
+    grep -q 'crash loop' "$TMPD/log"
+    [ "$(cat "$TMPD/run/boot-status")" = "failed: slurm daemon crash loop" ]
 }
