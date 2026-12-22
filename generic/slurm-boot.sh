@@ -150,10 +150,13 @@ TaskPlugin=task/affinity
 TaskPluginParam=None
 SlurmdParameters=config_overrides
 MpiDefault=none
-# Without accounting the main scheduler holds batch jobs as InvalidAccount and
-# only the backfill pass starts them (every 30 s by default). Measured with
-# slurm-wlm 23.11.4; sbatch jobs started after ~27 s.
-SchedulerParameters=bf_interval=1
+# Without accounting the main scheduler can never start a queued job: it fails
+# every one as InvalidAccount (assoc_mgr_validate_assoc_id returns an error when
+# there are no association lists), which hides why the job waits and fills
+# slurmctld.log. sched_interval=-1 turns it off. The backfill pass starts all
+# queued jobs; bf_interval=1 runs it every second instead of every 30 s.
+# Waiting jobs then show reason None. Measured with slurm-wlm 23.11.4.
+SchedulerParameters=bf_interval=1,sched_interval=-1
 ReturnToService=2
 # Keep finished jobs for a day so scontrol show job still has their ExitCode.
 MinJobAge=86400
