@@ -9,6 +9,7 @@ The base `d-laub/runpod-image:latest` / `:gpu` / `:cpu`. Includes:
 - `HOME=/root` on the container filesystem — **ephemeral**, wiped on pod stop/redeploy. No network-volume persistence: code is git-tracked and pushed to GitHub, caches are baked into the image, and only large data (project images) lives on a volume via an explicit symlink. See `/root/.claude/CLAUDE.md` (shipped in the image) for the pattern.
 - Single-node Slurm (`slurmctld`, `slurmd`, munge), started at boot from `/pre_start.sh` by `/usr/local/bin/slurm-boot`. The config is generated from the pod's real cpuset and GPUs. It arbitrates CPUs and GPUs for agents (see `CLAUDE.md`, "Compute: Slurm only")
 - `gpu-lock-monitor`: watches the GPUs that Slurm jobs hold and tells the agent session owning a job when its GPU sits idle or underused, or is used outside Slurm (see below)
+- A `slurm` agent skill (`generic/skills/slurm`), installed for Claude Code (`~/.claude/skills`), agy (`~/.gemini/config/skills`) and opencode (`~/.config/opencode/skills`)
 - `persist-claude-logs`: at boot (`/pre_start.sh`), if a volume is mounted at `/workspace`, moves Claude chat logs (`~/.claude/projects`: transcripts + auto-memory; `~/.claude/history.jsonl`) to `/workspace/claude/` and symlinks them back, so `claude --resume` works across restarts. No volume → no-op
 - Runtime config of rclone / aws (both `r2-scratch` and default profiles) / wandb / git identity from RunPod template secrets (re-wired into `/root` on every boot)
 
