@@ -380,8 +380,7 @@ _watchdog() {
     # munged and slurmctld alive; slurmd dead
     cat > "$TMPD/stub/pgrep" <<'SH'
 #!/bin/sh
-[ "$2" = "slurmd" ] && exit 1
-exit 0
+printf '%s\n' munged slurmctld | grep -Eqx "$2"
 SH
     chmod +x "$TMPD/stub/pgrep"
     run _recover STUB_SINFO=mix
@@ -397,8 +396,7 @@ SH
     mkdir -p "$TMPD/etc"; touch "$TMPD/etc/slurm.conf"
     cat > "$TMPD/stub/pgrep" <<'SH'
 #!/bin/sh
-[ "$2" = "slurmd" ] && exit 1
-exit 0
+printf '%s\n' munged slurmctld | grep -Eqx "$2"
 SH
     printf '#!/bin/sh\necho "scontrol $*" >> "%s/calls"\n' "$TMPD" > "$TMPD/stub/scontrol"
     chmod +x "$TMPD/stub/pgrep" "$TMPD/stub/scontrol"
@@ -413,8 +411,7 @@ SH
     mkdir -p "$TMPD/etc"; touch "$TMPD/etc/slurm.conf"
     cat > "$TMPD/stub/pgrep" <<'SH'
 #!/bin/sh
-[ "$2" = "slurmd" ] && exit 1
-exit 0
+printf '%s\n' munged slurmctld-wlm | grep -Eqx "$2"
 SH
     chmod +x "$TMPD/stub/pgrep"
     # 6 ticks with slurmd always dead -> 5 restarts then crash-loop backoff on tick 6
@@ -423,4 +420,22 @@ SH
     [ "$(grep -cx 'slurmd' "$TMPD/calls")" -eq 5 ]
     grep -q 'crash loop' "$TMPD/log"
     [ "$(cat "$TMPD/run/boot-status")" = "failed: slurm daemon crash loop" ]
+}
+
+@test "recover and already_up recognize -wlm process names after reconfigure" {
+    _start_env
+    mkdir -p "$TMPD/etc"; touch "$TMPD/etc/slurm.conf"
+    cat > "$TMPD/stub/pgrep" <<'SH'
+#!/bin/sh
+printf '%s\n' munged slurmctld-wlm slurmd-wlm | grep -Eqx "$2"
+SH
+    chmod +x "$TMPD/stub/pgrep"
+    run _recover
+    [ "$status" -eq 0 ]
+    [ ! -e "$TMPD/calls" ]
+
+    run _start STUB_PING="Slurmctld(primary) at x is UP"
+    [ "$status" -eq 0 ]
+    grep -q 'already up' "$TMPD/log"
+    [ ! -e "$TMPD/calls" ]
 }

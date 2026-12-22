@@ -96,14 +96,14 @@ claude_settings=${_POD_GUARD_CLAUDE_SETTINGS:-$HOME/.claude/settings.json}
 agy_hooks=${_POD_GUARD_AGY_HOOKS:-$HOME/.gemini/config/hooks.json}
 hook="$(cd "${BASH_SOURCE[0]%/*}" && pwd)/claude-hook.sh"
 
-spared_comm='^(bash|sh|dash|zsh|fish|sshd|sshd-session|tmux.*|screen|SCREEN|zellij|aoe|sleep|claude|agy|less|vim|nvim|top|htop|btop|nvtop|watch|slurmctld|slurmd|slurmstepd|slurmscriptd|munged)$'
+spared_comm='^(bash|sh|dash|zsh|fish|sshd|sshd-session|tmux.*|screen|SCREEN|zellij|aoe|sleep|claude|agy|less|vim|nvim|top|htop|btop|nvtop|watch|slurmctld(-wlm)?|slurmd(-wlm)?|slurmstepd(-wlm)?|slurmscriptd|munged)$'
 # Slurm's daemons are spared so a pause never freezes the scheduler; the job
 # processes under slurmstepd are paused like any other work.
 # Claude Code's native binary is named by its version (~/.local/share/claude/
 # versions/2.1.340), so its comm is "2.1.340", never "claude": match the path.
 spared_exe='/\.(vscode-server|cursor-server|zed_server)/|zed-remote-server|/claude/versions/'
 # Spared even at a critical level; shells only as interactive login shells.
-critical_comm='^(sshd|sshd-session|tmux.*|screen|SCREEN|zellij|slurmctld|slurmd|slurmstepd|slurmscriptd|munged)$'
+critical_comm='^(sshd|sshd-session|tmux.*|screen|SCREEN|zellij|slurmctld(-wlm)?|slurmd(-wlm)?|slurmstepd(-wlm)?|slurmscriptd|munged)$'
 shell_comm='^(bash|sh|dash|zsh|fish)$'
 
 log() { printf 'pod-guard: %s\n' "$*"; }

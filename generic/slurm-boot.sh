@@ -206,14 +206,21 @@ try() {
     "$@" >> "$LOG" 2>&1 || { log "failed: $*"; FAIL=${FAIL:-$*}; }
 }
 
+# Ubuntu's slurm-wlm ships /usr/sbin/slurm{ctld,d,stepd} as symlinks to
+# *-wlm binaries; after `scontrol reconfigure`, Slurm re-execs /proc/self/exe
+# so /proc/<pid>/comm becomes slurmctld-wlm / slurmd-wlm.
+_SLURMD_RE='slurmd(-wlm)?'
+_SLURMCTLD_RE='slurmctld(-wlm)?'
+_SLURMSTEPD_RE='slurmstepd(-wlm)?'
+
 # True when the controller answers and slurmd runs: nothing to restart.
 _already_up() {
-    timeout 2 scontrol ping 2>/dev/null | grep -q ' is UP' && pgrep -x slurmd >/dev/null 2>&1
+    timeout 2 scontrol ping 2>/dev/null | grep -q ' is UP' && pgrep -x "$_SLURMD_RE" >/dev/null 2>&1
 }
 
 # Stops the daemons, waiting (bounded) for them to exit, then SIGKILLs.
 _stop_daemons() {
-    local names=(slurmd slurmctld slurmscriptd slurmstepd munged) n i
+    local names=("$_SLURMD_RE" "$_SLURMCTLD_RE" slurmscriptd "$_SLURMSTEPD_RE" munged) n i
     command -v pkill >/dev/null 2>&1 || return 0
     for n in "${names[@]}"; do pkill -x "$n"; done
     for (( i = 0; i < 20; i++ )); do
@@ -262,13 +269,13 @@ recover() {
         try timeout 30 su -s /bin/sh munge -c munged
         restarted+=(munged)
     fi
-    if ! pgrep -x slurmctld >/dev/null 2>&1; then
+    if ! pgrep -x "$_SLURMCTLD_RE" >/dev/null 2>&1; then
         log "recover: slurmctld not running; restarting (preserving state)"
         [[ -f $SPOOL/ctld/env_cache/root ]] || _write_env_cache || true
         try timeout 30 slurmctld
         restarted+=(slurmctld)
     fi
-    if ! pgrep -x slurmd >/dev/null 2>&1; then
+    if ! pgrep -x "$_SLURMD_RE" >/dev/null 2>&1; then
         log "recover: slurmd not running; restarting (preserving running jobs)"
         try timeout 30 slurmd
         restarted+=(slurmd)
@@ -313,8 +320,8 @@ watchdog() {
         sleep "$interval"
         ticks=$(( ticks + 1 ))
         if [[ -f $ETC/slurm.conf ]] && {
-            ! pgrep -x slurmd >/dev/null 2>&1 \
-            || ! pgrep -x slurmctld >/dev/null 2>&1 \
+            ! pgrep -x "$_SLURMD_RE" >/dev/null 2>&1 \
+            || ! pgrep -x "$_SLURMCTLD_RE" >/dev/null 2>&1 \
             || ! pgrep -x munged >/dev/null 2>&1
         }; then
             now=$SECONDS
