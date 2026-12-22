@@ -79,6 +79,18 @@ wait_state() {
     return 1
 }
 
+# Poll for text in a file: the guard pauses processes first and writes the
+# status file and advice after, so a paused victim doesn't mean they're there.
+wait_grep() {
+    for _ in $(seq 50); do
+        grep -q "$1" "$2" 2>/dev/null && return 0
+        sleep 0.1
+    done
+    echo "'$1' not in $2:" >&2
+    cat "$2" >&2
+    return 1
+}
+
 @test "plenty of free space: nothing paused" {
     v=$(spawn_victim)
     start_guard
@@ -164,7 +176,7 @@ wait_state() {
     set_bp 549
     for p in "${pids[@]}"; do wait_state "$p" T; done
     grep -q "below critical" "$TMPD/log"
-    grep -q "agents (Claude Code, agy)" "$TMPD/run/status"
+    wait_grep "agents (Claude Code, agy)" "$TMPD/run/status"
     set_free 15
     for p in "${pids[@]}"; do wait_state "$p" S; done
 }
@@ -288,7 +300,7 @@ slurm_daemons_spared_at() {
     start_guard
     set_mem 94
     wait_state "$v" T
-    grep -q "kill a paused job" "$TMPD/log"
+    wait_grep "kill a paused job" "$TMPD/log"
 }
 
 @test "page cache doesn't count against memory headroom; shmem does" {
