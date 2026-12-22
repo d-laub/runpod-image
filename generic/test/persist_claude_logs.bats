@@ -65,3 +65,36 @@ _run() {
     _run
     [ "$(readlink "$TMPD/home/.claude/projects")" = "$TMPD/other" ]
 }
+
+@test "fresh boot: links antigravity-cli and aoe profiles to the volume" {
+    _run
+    [ "$(readlink "$TMPD/home/.gemini/antigravity-cli")" = "$TMPD/vol/antigravity-cli" ]
+    [ "$(readlink "$TMPD/home/.config/agent-of-empires/profiles")" = "$TMPD/vol/aoe/profiles" ]
+    [ -d "$TMPD/vol/antigravity-cli" ]
+    [ -d "$TMPD/vol/aoe/profiles" ]
+}
+
+@test "local antigravity-cli and aoe profiles are merged into the volume" {
+    mkdir -p "$TMPD/vol/antigravity-cli/conversations" "$TMPD/home/.gemini/antigravity-cli/conversations"
+    echo old > "$TMPD/vol/antigravity-cli/conversations/c1.db"
+    echo new > "$TMPD/home/.gemini/antigravity-cli/conversations/c2.db"
+    mkdir -p "$TMPD/vol/aoe/profiles/main" "$TMPD/home/.config/agent-of-empires/profiles/other"
+    echo s1 > "$TMPD/vol/aoe/profiles/main/sessions.json"
+    echo s2 > "$TMPD/home/.config/agent-of-empires/profiles/other/sessions.json"
+    _run
+    [ -L "$TMPD/home/.gemini/antigravity-cli" ]
+    [ "$(cat "$TMPD/vol/antigravity-cli/conversations/c1.db")" = old ]
+    [ "$(cat "$TMPD/vol/antigravity-cli/conversations/c2.db")" = new ]
+    [ -L "$TMPD/home/.config/agent-of-empires/profiles" ]
+    [ "$(cat "$TMPD/vol/aoe/profiles/main/sessions.json")" = s1 ]
+    [ "$(cat "$TMPD/vol/aoe/profiles/other/sessions.json")" = s2 ]
+}
+
+@test "does not move aoe daemon directory" {
+    mkdir -p "$TMPD/home/.config/agent-of-empires/daemon"
+    echo keep > "$TMPD/home/.config/agent-of-empires/daemon/lifetime.lock"
+    _run
+    [ ! -L "$TMPD/home/.config/agent-of-empires" ]
+    [ ! -L "$TMPD/home/.config/agent-of-empires/daemon" ]
+    [ "$(cat "$TMPD/home/.config/agent-of-empires/daemon/lifetime.lock")" = keep ]
+}
