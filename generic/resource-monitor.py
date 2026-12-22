@@ -31,7 +31,7 @@ Cores and memory are judged per job, from the same `scontrol -d show job`. Cores
 used = the summed CPU-time deltas of the job's processes per second (sampled
 every --interval); memory used = their summed PSS (every --mem-interval). Cores
 are judged against what the job asked for (CPUs/Task x NumTasks), not the whole
-cores Slurm allocates on SMT hosts; memory against the job's TRES mem= and, for
+cores Slurm allocates on SMT hosts; memory against the job's AllocTRES mem= and, for
 sizing, /run/slurm/mem-config (reserve_mib, pool_mib, def_mem_per_cpu_mib; without
 it, or without mem= in the job, memory is not judged). After --grace and over
 --window (judging starts once the samples cover half the window, and at least 3 samples):
@@ -55,7 +55,7 @@ a working agent after its next tool call. agy hooks are synchronous, so there
 it is injected as a system message before the agent's next model call: a
 working agent hears at once, an idle one when its user next writes. The daemon
 merges those hooks into the Claude Code user settings (which reload live in
-running sessions) and, when agy is set up (~/.gemini/config exists), into agy's
+running sessions) and, when agy is installed (on PATH or /root/.local/bin/agy), into agy's
 user hooks.json (read when agy starts), and re-merges them if something
 rewrites either file. Jobs without a session (started from a human's shell) go
 to alerts/_unowned.jsonl.
@@ -83,7 +83,7 @@ Settings (flags of `run` and `start`; `status` takes --dir), defaults in bracket
 
 Test hooks (locators only): _RES_MON_PROC (/proc for CPU time and PSS), _RES_MON_MEM_CONFIG
 (/run/slurm/mem-config), _RES_MON_SMI (nvidia-smi command), _RES_MON_SCONTROL (scontrol command), _RES_MON_CLAUDE_SETTINGS
-(settings file), _RES_MON_AGY_HOOKS (agy hooks.json), _RES_MON_TICKS (stop after
+(settings file), _RES_MON_AGY_HOOKS (agy hooks.json), _RES_MON_AGY_BIN (agy executable), _RES_MON_TICKS (stop after
 this many samples).
 """
 
@@ -96,6 +96,7 @@ import math
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -123,6 +124,7 @@ SMI = shlex.split(env("_RES_MON_SMI", "nvidia-smi"))
 SCONTROL = shlex.split(env("_RES_MON_SCONTROL", "scontrol"))
 SETTINGS = env("_RES_MON_CLAUDE_SETTINGS", os.path.expanduser("~/.claude/settings.json"))
 AGY_HOOKS = env("_RES_MON_AGY_HOOKS", os.path.expanduser("~/.gemini/config/hooks.json"))
+AGY_BIN = env("_RES_MON_AGY_BIN", shutil.which("agy") or "/root/.local/bin/agy")
 TICKS = int(env("_RES_MON_TICKS", "0"))
 PROC = env("_RES_MON_PROC", "/proc")  # only cpu_seconds and pss_mib read it
 MEM_CONFIG = env("_RES_MON_MEM_CONFIG", "/run/slurm/mem-config")
@@ -235,7 +237,7 @@ class JobInfo:
     pids: frozenset[int] | None = None  # None: listpids failed, membership unknown
     cores_req: int = 0  # CPUs/Task x NumTasks: what the job asked for (0: unknown)
     num_cpus: int = 0  # NumCPUs: what Slurm allocated (whole cores on SMT hosts)
-    mem_reserved_mib: int | None = None  # None: no mem= in TRES
+    mem_reserved_mib: int | None = None  # None: no mem= in AllocTRES
     gpus: list[int] = dataclasses.field(default_factory=list)
 
 
@@ -279,7 +281,7 @@ def parse_jobs(text, now):
         num = lambda key: int(g.group(1)) if (g := re.search(rf"\b{key}=(\d+)", block)) else None
         num_cpus, per_task, tasks = num("NumCPUs"), num("CPUs/Task"), num("NumTasks")
         cores_req = per_task * tasks if per_task and tasks else (num_cpus or 0)
-        tres = re.search(r"(?m)(?:^|\s)TRES=(\S*)", block)
+        tres = re.search(r"(?m)(?:^|\s)AllocTRES=(\S*)", block)
         mem = re.search(r"(?:^|,)mem=([^,\s]+)", tres.group(1)) if tres else None
         gpus = [i for g in re.findall(r"GRES=\S*?gpu[^\s(]*\(IDX:([\d,-]+)\)", block) for i in expand(g)]
         st = re.search(r"StartTime=(\S+)", block)
@@ -541,7 +543,7 @@ def install_hooks():
 
 def install_agy_hooks():
     """Add our named hook to agy's user hooks.json, if agy is set up on this pod."""
-    if not (os.path.isfile(HOOK) and os.path.isdir(os.path.dirname(AGY_HOOKS))):
+    if not (os.path.isfile(HOOK) and os.path.exists(AGY_BIN) and os.path.isdir(os.path.dirname(AGY_HOOKS))):
         return
     try:
         with open(AGY_HOOKS) as f:
@@ -794,12 +796,13 @@ def status():
         return 1
     s = json.loads(raw)
     print(f"resource-monitor, {time.time() - s['time']:.0f}s ago: mean over {dur(s['window'])}, "
-          f"alert below {s['threshold']:.0f}%")
+          f"GPU alert below {s['threshold']:.0f}%")
     if not s.get("slurm", True):
         print("Slurm unavailable (scontrol missing or failing): allocations are kept and nothing is judged until Slurm is back")
     if not s["gpus"]:
         print("no GPUs")
-    print(f"{'gpu':>3} {'now':>4} {'mean':>5} {'state':<13} {'alloc':>6} {'job':>6} {'session':<8} cmd")
+    else:
+        print(f"{'gpu':>3} {'now':>4} {'mean':>5} {'state':<13} {'alloc':>6} {'job':>6} {'session':<8} cmd")
     for gpu, g in sorted(s["gpus"].items(), key=lambda kv: int(kv[0])):
         mean = f"{g['mean_util']:.0f}%" if "mean_util" in g else "-"
         held = dur(g["held_s"]) if "held_s" in g else "-"

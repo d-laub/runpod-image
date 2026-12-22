@@ -40,7 +40,8 @@ BLOCK = """JobId=42 JobName=test
    JobState=RUNNING Reason=None Dependency=(null)
    StartTime=2020-01-01T00:00:00 EndTime=Unknown Deadline=N/A
    NumNodes=1 NumCPUs=2 NumTasks=1 CPUs/Task=1 ReqB:S:C:T=0:0:*:*
-   TRES={tres}
+   ReqTRES=cpu=1,mem=900G,node=1,billing=1
+   AllocTRES={tres}
    JOB_GRES=gpu:1
      Nodes=host CPU_IDs=9-10 Mem=0 GRES=gpu:1(IDX:3)
 """
@@ -54,6 +55,9 @@ class ParseJobs(unittest.TestCase):
         j = self.parse("cpu=2,mem=14810M,node=1,billing=2")
         self.assertEqual((j.cores_req, j.num_cpus, j.mem_reserved_mib), (1, 2, 14810))
         self.assertEqual(j.gpus, [3])
+
+    def test_alloc_without_mem_ignores_request(self):
+        self.assertIsNone(self.parse("cpu=2,node=1,billing=2").mem_reserved_mib)
 
     def test_fractional_gib(self):
         self.assertEqual(self.parse("cpu=2,mem=1.50G,node=1").mem_reserved_mib, 1536)

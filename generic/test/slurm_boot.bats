@@ -272,7 +272,7 @@ _prolog() {
 # Usage: _mem_node <MiB>
 _mem_node() { printf 'MemTotal: %d kB\n' $(( $1 * 1024 )) > "$TMPD/meminfo"; }
 
-_mem_config() { cat "$TMPD/run/mem-config"; }
+_mem_config() { cat "${1:-$TMPD/out}/mem-config"; }
 
 @test "memory: dev pod" {
     _mem_node 921600
@@ -283,11 +283,28 @@ _mem_config() { cat "$TMPD/run/mem-config"; }
     [ "$(_mem_config)" = "$(printf 'reserve_mib=92160\npool_mib=829440\ndef_mem_per_cpu_mib=7405')" ]
 }
 
-@test "memory: mem-config is mode 644 and leaves no temp file" {
+@test "memory: start installs mem-config mode 644 and leaves no temp file" {
     _mem_node 16384
-    _render "max 100000" "0-3"
+    _start_env
+    printf 'Name:\tinit\nCpus_allowed_list:\t0-3\n' > "$TMPD/status"
+    run _start
     [ "$(stat -c %a "$TMPD/run/mem-config")" = 644 ]
     [ -z "$(ls "$TMPD/run" | grep tmp)" ]
+}
+
+@test "memory: render does not touch the live mem-config" {
+    mkdir -p "$TMPD/run"
+    echo live > "$TMPD/run/mem-config"
+    _mem_node 16384
+    _render "max 100000" "0-3"
+    [ "$(cat "$TMPD/run/mem-config")" = live ]
+    [ -f "$TMPD/out/mem-config" ]
+}
+
+@test "memory: a very small DefMemPerCPU is logged" {
+    _mem_node 4
+    _render "max 100000" "0-3"
+    grep -q 'warning: DefMemPerCPU is only 1 MiB' "$TMPD/log"
 }
 
 @test "memory: small pod floor" {
@@ -307,6 +324,6 @@ _mem_config() { cat "$TMPD/run/mem-config"; }
     [ "$(cat "$TMPD/run/boot-status")" = ok ]
     grep -q ' RealMemory=2048 ' "$TMPD/etc/slurm.conf"
     grep -qx 'DefMemPerCPU=512' "$TMPD/etc/slurm.conf"
-    [ "$(_mem_config)" = "$(printf 'reserve_mib=2048\npool_mib=2048\ndef_mem_per_cpu_mib=512')" ]
+    [ "$(_mem_config "$TMPD/run")" = "$(printf 'reserve_mib=2048\npool_mib=2048\ndef_mem_per_cpu_mib=512')" ]
     grep -q 'small memory' "$TMPD/log"
 }

@@ -2,7 +2,7 @@
 # Single-node Slurm at pod boot.
 #
 #   slurm-boot render <outdir>   write slurm.conf, gres.conf, cgroup.conf,
-#                                cli_filter.lua only
+#                                cli_filter.lua, mem-config only
 #   slurm-boot start             render to /etc/slurm, (re)start munged,
 #                                slurmctld, slurmd; always exits 0
 #
@@ -81,6 +81,7 @@ _mem_split() {
         log "warning: small memory ($node MiB); reserving half ($reserve MiB)"
     fi
     def=$(( (node - reserve) / ncpu ))
+    (( def > 1 )) || log "warning: DefMemPerCPU is only $(( def > 0 ? def : 1 )) MiB ($node MiB node, $ncpu job CPUs)"
     echo "$reserve $(( node - reserve )) $(( def > 0 ? def : 1 ))"
 }
 
@@ -97,12 +98,8 @@ render() {
     local -A is_job=()
     node_mib=$(_mem_mib)
     read -r reserve pool def < <(_mem_split "$node_mib" "$(_cpu_expand "$jobs" | wc -l)")
-    # Also writes mem-config, which resource-monitor reads. Atomic: no partial reads.
-    local mc="$RUN/mem-config"
-    { mkdir -p "$RUN" \
-        && printf 'reserve_mib=%s\npool_mib=%s\ndef_mem_per_cpu_mib=%s\n' "$reserve" "$pool" "$def" > "$mc.tmp.$$" \
-        && chmod 644 "$mc.tmp.$$" && mv -f "$mc.tmp.$$" "$mc"; } 2>/dev/null \
-        || { rm -f "$mc.tmp.$$" 2>/dev/null; log "warning: cannot write mem-config"; }
+    # mem-config is read by resource-monitor; start installs it into $RUN.
+    printf 'reserve_mib=%s\npool_mib=%s\ndef_mem_per_cpu_mib=%s\n' "$reserve" "$pool" "$def" > "$out/mem-config"
 
     local layout shape="" abs=()
     while read -r id; do is_job[$id]=1; done < <(_cpu_expand "$jobs")
@@ -235,6 +232,10 @@ start() {
     mkdir -p "$SPOOL/ctld" "$SPOOL/d" "$LOGDIR" "$RUN" "$MUNGE_RUN" "$MUNGE_DIR" "$ETC" 2>/dev/null
 
     try render "$ETC"
+    # Atomic: resource-monitor never sees a partial file.
+    local mc="$RUN/mem-config"
+    { cp "$ETC/mem-config" "$mc.tmp.$$" && chmod 644 "$mc.tmp.$$" && mv -f "$mc.tmp.$$" "$mc"; } 2>/dev/null \
+        || { rm -f "$mc.tmp.$$" 2>/dev/null; log "warning: cannot write mem-config"; }
     # Fresh key per pod: the one the apt package makes is public in the image.
     local key="$MUNGE_DIR/munge.key"
     rm -f "$key"

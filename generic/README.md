@@ -85,13 +85,14 @@ and tells the session that started them.
 - **What it checks.** Every 5 s it samples each card's utilization and maps
   each card to the Slurm job that has it allocated, and that job to its
   processes. Once a GPU has been allocated to a job for 10 minutes, it judges
-  the last 10 minutes: **idle** (nothing on the card) or **underused** (mean
+  the last 10 minutes: **gpu-idle** (nothing on the card) or **gpu-underused** (mean
   utilization under 50%). It also flags a process that uses a card for 2
   minutes with no job holding it, or from another job's allocation
-  (**outside-slurm**). While Slurm is unavailable (`scontrol` missing, failing
-  or timing out), it raises no outside-slurm alerts and keeps the job
+  (**gpu-outside-slurm**). While Slurm is unavailable (`scontrol` missing, failing
+  or timing out), it raises no gpu-outside-slurm alerts and keeps the job
   allocations it already knows; `resource-monitor status` then shows "Slurm
-  unavailable".
+  unavailable". The `state` column of its GPU table keeps the bare names
+  (idle, underused, outside-slurm).
 - **Cores and memory.** Every 5 s it sums the CPU time of each job's
   processes (cores in use); every 30 s it sums their PSS (memory in use).
   Cores are judged against what the job asked for (`-c` times tasks, not the

@@ -78,7 +78,8 @@ JobId=$id JobName=test
    JobState=RUNNING Reason=None Dependency=(null)
    StartTime=2020-01-01T00:00:00 EndTime=Unknown Deadline=N/A
    NumNodes=1 NumCPUs=$cpt NumTasks=1 CPUs/Task=$cpt
-   TRES=$tres
+   ReqTRES=cpu=$cpt,mem=900G,node=1,billing=1
+   AllocTRES=$tres
 
 EOF
     echo "$last $id 0 0 0" >>"$TMPD/pids"
@@ -92,6 +93,7 @@ on_card() { echo "$1, $2, 1000" >>"$TMPD/apps"; }
 monitor() {
     env _RES_MON_SCONTROL="$TMPD/scontrol" _RES_MON_SMI="$TMPD/smi" \
         _RES_MON_CLAUDE_SETTINGS="$TMPD/settings.json" _RES_MON_AGY_HOOKS="$TMPD/gemini/config/hooks.json" \
+        _RES_MON_AGY_BIN="$TMPD/bin/agy" \
         _RES_MON_MEM_CONFIG="$TMPD/mem-config" _RES_MON_TICKS=3 "$@" python3 "$MON" run --dir "$TMPD/run" --interval 0 --grace 0 --outside-grace 0 $FLAGS
 }
 
@@ -252,7 +254,7 @@ EOF
 }
 
 @test "agy hooks merge into hooks.json idempotently, keeping the rest" {
-    mkdir -p "$TMPD/gemini/config"
+    mkdir -p "$TMPD/gemini/config" "$TMPD/bin" && touch "$TMPD/bin/agy"
     echo '{"mine": {"PreToolUse": [{"matcher": "run_command", "hooks": [{"command": "x"}]}]}}' >"$TMPD/gemini/config/hooks.json"
     monitor
     cp "$TMPD/gemini/config/hooks.json" "$TMPD/first.json"
@@ -267,9 +269,10 @@ assert entry["command"].endswith("resource-monitor-hook.sh agy"), entry
 EOF
 }
 
-@test "agy hooks are not installed where agy is not set up" {
+@test "agy hooks are not installed where agy is not installed" {
+    mkdir -p "$TMPD/gemini/config/skills"
     monitor
-    [ ! -e "$TMPD/gemini" ]
+    [ ! -e "$TMPD/gemini/config/hooks.json" ]
 }
 
 @test "the agy hook injects each alert once, to the main agent only" {
@@ -387,7 +390,7 @@ EOF
 }
 
 @test "migration: agy hooks key of the old name is replaced" {
-    mkdir -p "$TMPD/gemini/config"
+    mkdir -p "$TMPD/gemini/config" "$TMPD/bin" && touch "$TMPD/bin/agy"
     echo '{"gpu-lock-monitor": {"PreInvocation": []}, "mine": {}}' >"$TMPD/gemini/config/hooks.json"
     monitor
     python3 - "$TMPD/gemini/config/hooks.json" <<'EOF'
@@ -407,6 +410,8 @@ EOF
     run python3 "$MON" status --dir "$TMPD/run"
     [ "$status" -eq 0 ]
     [[ $output == *"no GPUs"* ]]
+    [[ $output == *"GPU alert below"* ]]
+    [[ $output != *"state"* ]]
 }
 
 @test "cpu-idle end to end" {

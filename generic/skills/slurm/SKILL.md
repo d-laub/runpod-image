@@ -38,7 +38,7 @@ srun -c 8 --mem=40G --gres=gpu:1 pixi run python train.py
   `PYTEST_XDIST_AUTO_NUM_WORKERS` and others) equal your `-c`. For worker pools a tool sizes
   itself (data loader workers, `multiprocessing.Pool()`, `make -j`), pass
   `$SLURM_CPUS_PER_TASK` explicitly: many tools count the whole machine.
-- **Memory (`--mem`)**: without it a job reserves `-c` × `def_mem_per_cpu_mib`.
+- **Memory (`--mem`)**: without it a job reserves NumCPUs (the allocated CPUs, `scontrol show job`) × `def_mem_per_cpu_mib`.
   Pass `--mem` only when you have evidence the job needs more than that
   default (a measured peak, or the size of data it loads into memory); then
   ask for that need plus about 20%. No evidence: leave `--mem` off. A guess
@@ -120,6 +120,6 @@ tell the user it can't run until Slurm is back, and offer the restart.
 | "It's only 90 seconds / niced / in my own shell" | Shell cores are shared by every agent. Heavy work goes in a job, or waits. |
 | "GPU 5 is at 0%, I'll just use it" | Unallocated to you means not yours. Use Slurm. |
 | "`-n auto` / default workers will match the job" | Many tools count the whole machine. Use `$SLURM_CPUS_PER_TASK`. |
-| "The default memory is probably enough" | Default = cores × `def_mem_per_cpu_mib`. Compare it with what the job loads. |
+| "The default memory is probably enough" | Default = allocated CPUs (NumCPUs) × `def_mem_per_cpu_mib`. Compare it with what the job loads. |
 | "I'll add a bit of `--mem` headroom to be safe" | Without evidence of need, the default is the right size. Padding is waste the monitor reports. |
 | "`srun` it and wait" (for a long job) | Use `sbatch` and read the log; a queued `srun` blocks your tool call. |
