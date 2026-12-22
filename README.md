@@ -28,13 +28,13 @@ CoreWeave node, with a Secret in place of RunPod template secrets and a
 | generic         | GPU     | `latest` (default branch), `gpu` | `gpu-<build_id>`                  |
 | generic         | CPU     | `cpu`                            | `cpu-<build_id>`                  |
 
-`build_id` is `<repo-sha7>-t<dlaub-togo-sha7>` — it names **both** inputs that
-determine image content. That is what keeps the tag immutable: because upstream
-`dlaub-togo` can trigger a rebuild of an unchanged repo commit (see
-[CI](#ci)), a tag keyed on the repo SHA alone would silently change content
-under anyone who pinned it.
+`build_id` is `<inputs10>-t<dlaub-togo-sha7>`. `inputs10` hashes the build
+context (`generic/`) and the workflow file (base images, build args), so the id
+names everything that determines image content, not a commit. That keeps the
+tag immutable (upstream `dlaub-togo` can trigger a rebuild of an unchanged repo
+commit, see [CI](#ci)) and lets a PR's image be reused after merge.
 
-Only pushes to `main`/`master` build and publish. To publish a branch image, run `gh workflow run docker-image.yml --ref <branch>` (`workflow_dispatch`), which publishes `<branch>-gpu` / `<branch>-cpu`.
+Only pushes to `main`/`master` publish the moving tags. To publish a branch image, run `gh workflow run docker-image.yml --ref <branch>` (`workflow_dispatch`), which publishes `<branch>-gpu` / `<branch>-cpu`.
 
 ## Build locally
 
@@ -62,20 +62,26 @@ docker build \
 ## CI
 
 [`.github/workflows/docker-image.yml`](.github/workflows/docker-image.yml) runs
-in four stages:
+in four jobs:
 
 1. **`test`** — runs `bats generic/test/`. This **gates** the image build:
    `cgroup-threads.sh` ships to `/etc/profile.d/`, so a regression in it breaks
    every login shell of every pod started from these images.
 2. **`resolve`** — resolves `d-laub/dlaub-togo@main` to a commit SHA and derives
-   `build_id`. On a *scheduled* run it also probes GHCR for
-   `:{gpu,cpu}-<build_id>`; if both already exist, nothing upstream moved and
-   every later stage is skipped.
-3. **`generic`** (`needs: [test, resolve]`) — builds the base GPU/CPU images and
-   pushes `:latest` / `:gpu` / `:cpu` plus the immutable `:{gpu,cpu}-<build_id>`
-   tag. The resolved upstream SHA is passed as the `DLAUB_TOGO_REF` build-arg.
+   `build_id`, then probes GHCR for `:{gpu,cpu}-<build_id>`.
+3. **`generic`** (`needs: [test, resolve]`, only if either image is missing) —
+   builds the GPU/CPU images and pushes the immutable `:{gpu,cpu}-<build_id>`
+   tag, plus `:latest` / `:gpu` / `:cpu` on the default branch. The resolved
+   upstream SHA is passed as the `DLAUB_TOGO_REF` build-arg.
+4. **`promote`** (only if both images exist, never on PRs) — points the moving
+   tags at the existing `:{gpu,cpu}-<build_id>` with
+   `docker buildx imagetools create`. No build; takes seconds.
 
-PRs build but don't push. GHA cache is scoped per variant.
+PRs from this repo push only `:{gpu,cpu}-<build_id>`. Merging one to `main`
+then promotes those images instead of rebuilding, as long as `main` and
+`dlaub-togo` haven't moved since the PR's last build (the PR is built on its
+merge with `main`). Fork PRs build without pushing. GHA cache is scoped per
+variant.
 
 ### Rebuilding when the shell environment changes
 
@@ -84,8 +90,8 @@ at build time, so upstream commits must reach the published images. Two triggers
 cover this:
 
 - **Daily `schedule`** — always active, no credentials needed. Cheap: when
-  upstream is unchanged the `resolve` probe short-circuits every build stage,
-  leaving only `test` and two registry lookups.
+  upstream is unchanged the images already exist, so `promote` re-points the
+  tags and nothing is built.
 - **`repository_dispatch` (`dlaub-togo-updated`)** — the instant path, fired by
   `.github/workflows/notify-runpod-image.yml` in `dlaub-togo`. That workflow
   no-ops until the `RUNPOD_IMAGE_DISPATCH_TOKEN` secret (a PAT with `repo`
