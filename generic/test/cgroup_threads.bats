@@ -34,7 +34,7 @@ teardown() {
 # Usage: _run v2_cpu_max_file v1_quota_file v1_period_file
 _run() {
     env -i \
-        _CPU_LAYOUT="$_CPU_LAYOUT" _CPU_STATUS="$_CPU_STATUS" \
+        _CPU_LAYOUT="$_CPU_LAYOUT" _CPU_STATUS="$_CPU_STATUS" _CPU_SYSFS=/nonexistent \
         PATH="$PATH" \
         HOME="$HOME" \
         _CGROUP_V2_CPU_MAX="$1" \
@@ -104,7 +104,7 @@ _run() {
     echo "400000 100000" > "$TMPD/v2/cpu.max"
     result=$(
         env -i \
-        _CPU_LAYOUT="$_CPU_LAYOUT" _CPU_STATUS="$_CPU_STATUS" \
+        _CPU_LAYOUT="$_CPU_LAYOUT" _CPU_STATUS="$_CPU_STATUS" _CPU_SYSFS=/nonexistent \
             PATH="$PATH" \
             HOME="$HOME" \
             _CGROUP_V2_CPU_MAX="$TMPD/v2/cpu.max" \
@@ -132,7 +132,7 @@ _run() {
     echo "400000 100000" > "$TMPD/v2/cpu.max"
     result=$(
         env -i \
-        _CPU_LAYOUT="$_CPU_LAYOUT" _CPU_STATUS="$_CPU_STATUS" \
+        _CPU_LAYOUT="$_CPU_LAYOUT" _CPU_STATUS="$_CPU_STATUS" _CPU_SYSFS=/nonexistent \
             PATH="$PATH" \
             HOME="$HOME" \
             _CGROUP_V2_CPU_MAX="$TMPD/v2/cpu.max" \
@@ -154,7 +154,7 @@ _devpod() {
     echo "max 100000" > "$TMPD/v2/cpu.max"
     printf 'Cpus_allowed_list:\t1-28,32-63,65-92,96-127\n' > "$TMPD/status"
     env -i PATH="$PATH" HOME="$HOME" \
-        _CPU_LAYOUT="$_CPU_LAYOUT" _CPU_STATUS="$TMPD/status" \
+        _CPU_LAYOUT="$_CPU_LAYOUT" _CPU_STATUS="$TMPD/status" _CPU_SYSFS=/nonexistent \
         _CGROUP_V2_CPU_MAX="$TMPD/v2/cpu.max" \
         _CGROUP_V1_QUOTA=/nonexistent _CGROUP_V1_PERIOD=/nonexistent \
         "$@" \

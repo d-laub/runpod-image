@@ -24,6 +24,7 @@ RUN apt-get update \
         ca-certificates \
         curl \
         git \
+        liblua5.1-0 \
         munge \
         rsync \
         slurm-wlm \
