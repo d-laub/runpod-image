@@ -33,8 +33,9 @@ srun -c 8 --mem=40G --gres=gpu:1 pixi run python train.py
 ```
 
 - **Cores (`-c`)**: what the job really runs in parallel. A job gets 1 core
-  without `-c`. Thread variables (`OMP_NUM_THREADS`, `PYTEST_XDIST_AUTO_NUM_WORKERS`
-  and others) are set to the job's cores. For worker pools a tool sizes
+  without `-c`. Slurm hands out whole physical cores, so an odd `-c` is rounded
+  up (on a 2-thread-per-core pod `-c 1` holds 2 CPUs). Thread variables (`OMP_NUM_THREADS`,
+  `PYTEST_XDIST_AUTO_NUM_WORKERS` and others) equal your `-c`. For worker pools a tool sizes
   itself (data loader workers, `multiprocessing.Pool()`, `make -j`), pass
   `$SLURM_CPUS_PER_TASK` explicitly: many tools count the whole machine.
 - **Memory (`--mem`)**: without it a job reserves `-c` × `def_mem_per_cpu_mib`.
