@@ -42,6 +42,9 @@ CPU_THREAD_VARS=(
     VECLIB_MAXIMUM_THREADS BLIS_NUM_THREADS NUMEXPR_NUM_THREADS
     NUMBA_NUM_THREADS RAYON_NUM_THREADS PYTORCH_OPENMP_THREADS
     TF_NUM_INTEROP_THREADS TF_NUM_INTRAOP_THREADS JULIA_NUM_THREADS
+    # pytest-xdist's -n auto counts the host's physical cores (via psutil),
+    # ignoring the affinity mask, so a 16-core job would start 64 workers.
+    PYTEST_XDIST_AUTO_NUM_WORKERS
 )
 
 # Prints the CFS quota in whole cores, or nothing if no quota is set.
