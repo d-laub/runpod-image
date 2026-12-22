@@ -1,6 +1,6 @@
 # Resource monitor: GPU, CPU and RAM reservations in Slurm
 
-Status: design, approved in conversation 2026-12-21 (RAM reserved through Slurm, option 2).
+Status: approved 2026-12-22 (RAM reserved through Slurm, option 2). SMT amendments: see the plan, docs/superpowers/plans/2026-12-21-resource-monitor.md.
 Builds on `docs/superpowers/specs/2026-12-20-slurm-dev-pod-design.md` (merged in PR #26).
 
 ## Why
