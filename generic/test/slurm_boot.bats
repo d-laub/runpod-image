@@ -283,6 +283,13 @@ _mem_config() { cat "$TMPD/run/mem-config"; }
     [ "$(_mem_config)" = "$(printf 'reserve_mib=92160\npool_mib=829440\ndef_mem_per_cpu_mib=7405')" ]
 }
 
+@test "memory: mem-config is mode 644 and leaves no temp file" {
+    _mem_node 16384
+    _render "max 100000" "0-3"
+    [ "$(stat -c %a "$TMPD/run/mem-config")" = 644 ]
+    [ -z "$(ls "$TMPD/run" | grep tmp)" ]
+}
+
 @test "memory: small pod floor" {
     _mem_node 16384
     _render "max 100000" "0-3"
@@ -295,7 +302,6 @@ _mem_config() { cat "$TMPD/run/mem-config"; }
     _mem_node 4096
     _start_env
     printf 'Name:\tinit\nCpus_allowed_list:\t0-3\n' > "$TMPD/status"
-    printf 'MemTotal: %d kB\n' $(( 4096 * 1024 )) > "$TMPD/meminfo"
     run _start
     [ "$status" -eq 0 ]
     [ "$(cat "$TMPD/run/boot-status")" = ok ]

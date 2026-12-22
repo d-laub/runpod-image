@@ -97,8 +97,12 @@ render() {
     local -A is_job=()
     node_mib=$(_mem_mib)
     read -r reserve pool def < <(_mem_split "$node_mib" "$(_cpu_expand "$jobs" | wc -l)")
-    mkdir -p "$RUN" 2>/dev/null
-    printf 'reserve_mib=%s\npool_mib=%s\ndef_mem_per_cpu_mib=%s\n' "$reserve" "$pool" "$def" > "$RUN/mem-config"
+    # Also writes mem-config, which resource-monitor reads. Atomic: no partial reads.
+    local mc="$RUN/mem-config"
+    { mkdir -p "$RUN" \
+        && printf 'reserve_mib=%s\npool_mib=%s\ndef_mem_per_cpu_mib=%s\n' "$reserve" "$pool" "$def" > "$mc.tmp.$$" \
+        && chmod 644 "$mc.tmp.$$" && mv -f "$mc.tmp.$$" "$mc"; } 2>/dev/null \
+        || { rm -f "$mc.tmp.$$" 2>/dev/null; log "warning: cannot write mem-config"; }
 
     local layout shape="" abs=()
     while read -r id; do is_job[$id]=1; done < <(_cpu_expand "$jobs")
