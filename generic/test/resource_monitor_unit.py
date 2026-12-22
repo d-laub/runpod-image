@@ -94,11 +94,26 @@ class UsageSampling(unittest.TestCase):
         u.sample_cpu(20.0, {2: 13.0}, 600)  # pid 1 vanished: dropped, pid 2 counted
         self.assertEqual(list(u.cpu)[-1], (20.0, 1.0))
 
+    def test_recycled_pid_starts_fresh(self):
+        u = M.Usage()
+        u.sample_cpu(0.0, {(1, 100): 10.0}, 600)
+        u.sample_cpu(10.0, {(1, 200): 500.0}, 600)  # same pid, new process
+        self.assertEqual(list(u.cpu), [])
+
     def test_trim_to_window(self):
         u = M.Usage()
         for t in range(0, 100, 10):
             u.sample_mem(float(t), 5.0, 30)
         self.assertEqual(u.mem[0][0], 60.0)
+
+
+class AlertsDue(unittest.TestCase):
+    def test_repeat_and_reset(self):
+        al = {}
+        self.assertEqual(M.alerts_due(al, ["a"], 100.0, 1800), ["a"])
+        self.assertEqual(M.alerts_due(al, ["a"], 200.0, 1800), [])
+        self.assertEqual(M.alerts_due(al, [], 300.0, 1800), [])      # the problem ended
+        self.assertEqual(M.alerts_due(al, ["a"], 400.0, 1800), ["a"])  # and came back
 
 
 class CpuJudging(unittest.TestCase):
@@ -204,6 +219,10 @@ class MemJudging(unittest.TestCase):
 
     def test_no_underused_before_grace(self):
         self.assertIsNone(self.judge(self.underused_job(), mem_usage(40 * GIB, held=100)))
+
+    def test_over_without_default_share(self):
+        j = job(mem_reserved_mib=29 * GIB)
+        self.assertEqual(M.judge_mem(j, mem_usage(61 * GIB, span=60), NOW, CFG, None, POOL)[0], "mem-over")
 
     def test_no_reservation_skips_memory(self):
         self.assertIsNone(self.judge(job(mem_reserved_mib=None), mem_usage(900 * GIB)))

@@ -34,7 +34,7 @@ are judged against what the job asked for (CPUs/Task x NumTasks), not the whole
 cores Slurm allocates on SMT hosts; memory against the job's TRES mem= and, for
 sizing, /run/slurm/mem-config (reserve_mib, pool_mib, def_mem_per_cpu_mib; without
 it, or without mem= in the job, memory is not judged). After --grace and over
---window:
+--window (judging starts once the samples cover half the window, and at least 3 samples):
 
     cpu-idle        mean cores used below 0.1
     cpu-underused   2+ cores requested, mean below --cpu-thresh percent of them and a
@@ -128,6 +128,7 @@ PROC = env("_RES_MON_PROC", "/proc")  # only cpu_seconds and pss_mib read it
 MEM_CONFIG = env("_RES_MON_MEM_CONFIG", "/run/slurm/mem-config")
 HOOK = os.path.join(os.path.dirname(os.path.realpath(__file__)), "resource-monitor-hook.sh")
 HOOK_NAMES = ("gpu-lock-hook.sh", "resource-monitor-hook.sh")  # the old name is migrated away
+OWNER_RETRY = 60  # seconds between owner lookups for a job with no session yet
 SETTINGS_EVERY = 60  # seconds between checks that our hooks are still installed
 
 
@@ -387,7 +388,7 @@ class Usage:
         self.since = since  # monotonic time the job started (or we first saw it, if later)
         self.cpu = collections.deque()
         self.mem = collections.deque()
-        self._prev = {}  # pid -> (t, cpu seconds) at the last sample
+        self._prev = {}  # (pid, start time) -> (t, cpu seconds) at the last sample; a reused pid starts fresh
 
     @staticmethod
     def _trim(samples, now, window):
@@ -395,20 +396,23 @@ class Usage:
             samples.popleft()
 
     def sample_cpu(self, now, cpu_by_pid, window):
-        """Add cores used since the last sample; a pid seen for the first time counts from the next."""
+        """Add cores used since the last sample; a process seen for the first time counts from the next.
+
+        cpu_by_pid is keyed by (pid, start time) so that a recycled pid is a new process."""
         used = None
         for pid, secs in cpu_by_pid.items():
             before = self._prev.get(pid)
             if before and now > before[0]:
                 used = (used or 0.0) + max(0.0, secs - before[1]) / (now - before[0])
-        self._prev = {pid: (now, secs) for pid, secs in cpu_by_pid.items()}  # vanished pids drop out
+        self._prev = {pid: (now, secs) for pid, secs in cpu_by_pid.items()}  # vanished processes drop out
         if used is not None:
             self.cpu.append((now, used))
         self._trim(self.cpu, now, window)
 
-    def sample_mem(self, now, mib, window):
+    def sample_mem(self, now, mib, keep):
+        """Add a memory sample and drop those older than `keep` seconds."""
         self.mem.append((now, mib))
-        self._trim(self.mem, now, window)
+        self._trim(self.mem, now, keep)
 
 
 def window_of(samples, now, cfg):
@@ -417,6 +421,19 @@ def window_of(samples, now, cfg):
     if len(pts) < MIN_SAMPLES or pts[-1][0] - pts[0][0] < MIN_SPAN * cfg.window:
         return None
     return [v for _, v in pts]
+
+
+def alerts_due(alerted, active, now, repeat):
+    """Kinds in `active` whose last alert is at least `repeat` s old (or none yet).
+
+    `alerted` (kind -> last alert time) is updated: due kinds are stamped and kinds no longer
+    active are forgotten, so a problem that ends and comes back alerts again at once."""
+    due = [k for k in active if now - alerted.get(k, -repeat) >= repeat]
+    for k in list(alerted):
+        if k not in active:
+            del alerted[k]
+    alerted.update(dict.fromkeys(due, now))
+    return due
 
 
 def ceil(x):
@@ -456,16 +473,17 @@ def judge_cpu(job, usage, now, cfg):
             f"`srun --pty` shell, exit it. Otherwise find out why it computes nothing (`py-spy dump "
             f"--pid <pid>`) and relaunch with `-c N` for the cores it really uses; cores held here "
             f"are cores no other agent can have.{tail}")}
-    ask = suggest_cores(usage, now, cfg)
-    if job.cores_req >= 2 and mean < cfg.cpu_thresh / 100 * job.cores_req and ask < job.cores_req:
-        return "cpu-underused", {**fields, "message": (
-            f"{head} but used {mean:.1f} of them over the last {dur(span)} (alert threshold "
-            f"{cfg.cpu_thresh:.0f}%). Rerun with `-c {ask}` (its busiest minute needed {ask}); cores "
-            f"held here are cores no other agent can have.{tail}")}
+    if job.cores_req >= 2 and mean < cfg.cpu_thresh / 100 * job.cores_req:
+        ask = suggest_cores(usage, now, cfg)
+        if ask < job.cores_req:
+            return "cpu-underused", {**fields, "message": (
+                f"{head} but used {mean:.1f} of them over the last {dur(span)} (alert threshold "
+                f"{cfg.cpu_thresh:.0f}%). Rerun with `-c {ask}` (its busiest minute needed {ask}); cores "
+                f"held here are cores no other agent can have.{tail}")}
     return None
 
 
-def judge_mem(job, usage, now, cfg, def_mem_per_cpu_mib, pool_mib):
+def judge_mem(job, usage, now, cfg, def_mem_per_cpu_mib, pool_mib):  # def_mem_per_cpu_mib: None if unknown
     """(kind, alert fields) if the job outgrew or barely uses its memory reservation, else None."""
     reserved = job.mem_reserved_mib
     if reserved is None or not usage.mem:
@@ -495,7 +513,7 @@ def judge_mem(job, usage, now, cfg, def_mem_per_cpu_mib, pool_mib):
             f"{reserved / 1024:.0f} GiB; other jobs were promised that memory. {fix}{tail}")}
     # Reserved far more than the default share and far more than it ever used.
     vals = window_of(usage.mem, now, cfg)
-    if vals is None or held < cfg.grace or job.num_cpus < 1:
+    if vals is None or held < cfg.grace or job.num_cpus < 1 or not def_mem_per_cpu_mib:
         return None
     if reserved > job.num_cpus * def_mem_per_cpu_mib and peak < cfg.mem_thresh / 100 * reserved:
         gib, _ = suggest_mem_gib(peak, pool_mib)
@@ -609,8 +627,7 @@ def judge(gpu, g, alloc, now):
         else:
             state = "ok"
     cmd = cmdline(pid) if pid else "(job process not found)"
-    if state in ("idle", "underused") and now - alloc.alerted.get(state, -CFG.repeat) >= CFG.repeat:
-        alloc.alerted[state] = now
+    if alerts_due(alloc.alerted, [state] if state in ("idle", "underused") else [], now, CFG.repeat):
         span = now - alloc.samples[0][0]
         append_alert({"time": time.time(), "kind": f"gpu-{state}", "gpu": gpu, "job": job.id, "pid": pid,
                       "session": session, "job_dir": job_dir, "cwd": cwd(pid) if pid else None,
@@ -628,6 +645,7 @@ class JobState:
         self.usage = Usage(now - max(0.0, time.time() - job.start))
         self.alerted = {}  # kind -> last alert time
         self.session = self.job_dir = None
+        self.owner_at = None  # monotonic time of the last owner() lookup
 
 
 def judge_gpus(gpus, jobs, allocs, outside, status, now):
@@ -676,34 +694,34 @@ def judge_jobs(jobs, states, status, now, mem_due, mem_cfg):
     """Sample every job's cores (and memory when due), judge them, fill status["jobs"]."""
     for jid in set(states) - set(jobs):
         del states[jid]
-    judge_memory = all(k in mem_cfg for k in ("pool_mib", "def_mem_per_cpu_mib"))
     for job in jobs.values():
-        state = states.setdefault(job.id, JobState(job, now))
+        if job.id not in states:
+            states[job.id] = JobState(job, now)
+        state = states[job.id]
         usage, pids = state.usage, sorted(job.pids or ())
         if job.pids is not None:
-            cpu = {p: c for p in pids if (c := cpu_seconds(p)) is not None}
+            cpu = {(p, starttime(p)): c for p in pids if (c := cpu_seconds(p)) is not None}
             usage.sample_cpu(now, cpu, CFG.window)
             if mem_due:
                 pss = [m for p in pids if (m := pss_mib(p)) is not None]
                 if pss:  # nothing readable: no sample, so no memory alert
-                    usage.sample_mem(now, sum(pss), CFG.window)
-        if state.session is None:
+                    usage.sample_mem(now, sum(pss), max(CFG.window, CFG.mem_over_grace))
+        if state.session is None and (state.owner_at is None or now - state.owner_at >= OWNER_RETRY):
+            state.owner_at = now
             state.session, state.job_dir = owner(pids)
         verdicts = [judge_cpu(job, usage, now, CFG)]
-        if judge_memory:
-            verdicts.append(judge_mem(job, usage, now, CFG, mem_cfg["def_mem_per_cpu_mib"], mem_cfg["pool_mib"]))
+        if "pool_mib" in mem_cfg:  # mem-over needs the pool; mem-underused also the default share
+            verdicts.append(judge_mem(job, usage, now, CFG, mem_cfg.get("def_mem_per_cpu_mib"), mem_cfg["pool_mib"]))
         pid = pids[0] if pids else None
         cmd = cmdline(pid) if pid else "(job process not found)"
-        active = []
-        for verdict in filter(None, verdicts):
-            kind, fields = verdict
-            active.append(kind)
-            if now - state.alerted.get(kind, -CFG.repeat) >= CFG.repeat:
-                state.alerted[kind] = now
-                append_alert({"time": time.time(), "kind": kind, "job": job.id, "pid": pid,
-                              "session": state.session, "job_dir": state.job_dir,
-                              "cwd": cwd(pid) if pid else None, "cmd": cmd, **fields})
-                log(f"job {job.id} {kind}: {fields['message'].split(': ', 1)[1][:150]} (session {state.session})")
+        found = dict(filter(None, verdicts))
+        active = list(found)
+        for kind in alerts_due(state.alerted, active, now, CFG.repeat):
+            fields = found[kind]
+            append_alert({"time": time.time(), "kind": kind, "job": job.id, "pid": pid,
+                          "session": state.session, "job_dir": state.job_dir,
+                          "cwd": cwd(pid) if pid else None, "cmd": cmd, **fields})
+            log(f"job {job.id} {kind}: {fields['message'].split(': ', 1)[1][:150]} (session {state.session})")
         cores = [v for t, v in usage.cpu if t >= now - CFG.window]
         mems = [v for t, v in usage.mem if t >= now - CFG.window]
         status["jobs"][str(job.id)] = {

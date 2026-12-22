@@ -96,7 +96,8 @@ and tells the session that started them.
   processes (cores in use); every 30 s it sums their PSS (memory in use).
   Cores are judged against what the job asked for (`-c` times tasks, not the
   whole cores Slurm allocates on SMT hosts), memory against the job's `mem=`
-  reservation. After the same grace period and over the last window:
+  reservation. After the same grace period and over the last window (judging starts once
+  the samples cover half the window, with at least 3 samples):
   **cpu-idle** (mean under 0.1 cores), **cpu-underused** (asked for 2 or more
   cores, mean under 50% of them; the alert names a smaller `-c`),
   **mem-over** (above the reservation for 60 s; needs no grace; names a
