@@ -59,6 +59,13 @@ the node is idle (no workloads), not that it is unready.
 When done: `kubectl delete pod dev`. `/workspace` persists; `/root` does not,
 so push your code first. The reserved node bills whether or not the pod runs.
 
+Slurm runs inside the pod and shares its CPUs and GPUs between your shells
+and your jobs. With 32 or more usable cores, shells get the first 8 and no
+GPU; jobs get the rest (see `generic/CLAUDE.md`, "Compute: Slurm only"). Look
+with `sinfo` (the node and its resources), `squeue` (running and queued jobs)
+and `gpu-lock-monitor status` (each GPU and the job holding it). Start work with
+`srun -c N [--gres=gpu:K] cmd` or `sbatch`; `scancel <jobid>` stops a job.
+
 The pod has `CAP_SYS_PTRACE`, so `py-spy dump --pid <pid>` (and `py-spy top`,
 `gdb -p`) work on running processes. Without it the node's
 `kernel.yama.ptrace_scope=1` only allows tracing your own child processes,
@@ -92,8 +99,9 @@ because the limits are what do the killing:
   free space on `/workspace` (5% / 8%), and memory headroom (7% / 12%).
   Memory headroom excludes page cache, because the kernel can free that.
 - When a check trips, it SIGSTOPs running jobs (it doesn't kill them) and warns
-  every terminal. Shells, sshd, tmux/zellij/aoe, editor servers, Claude Code
-  and agy keep running, and so do commands you start after the pause, so you can clean
+  every terminal. Shells, sshd, tmux/zellij/aoe, editor servers, Claude Code,
+  agy and the Slurm daemons (`slurmctld`, `slurmd`, `slurmstepd`, `slurmscriptd`, `munged`)
+  keep running, and so do commands you start after the pause, so you can clean
   up: delete files, or for memory, kill one of the paused jobs the warning
   names. Once the tripped resource recovers, the jobs continue. If it keeps
   falling while paused, the guard pauses again, catching any new jobs.

@@ -24,7 +24,10 @@ RUN apt-get update \
         ca-certificates \
         curl \
         git \
+        munge \
         rsync \
+        slurm-wlm \
+    && rm -f /etc/munge/munge.key \
     && rm -rf /var/lib/apt/lists/*
 
 # Build-time: install dlaub-togo shell + pixi globals + Claude tooling into
@@ -35,14 +38,22 @@ COPY setup_bash.sh /tmp/setup_bash.sh
 RUN DLAUB_TOGO_REF="${DLAUB_TOGO_REF}" bash /tmp/setup_bash.sh \
     && rm /tmp/setup_bash.sh
 
-# Sets CPU affinity + thread-count env vars from CFS quota on every login shell
+# Sets CPU affinity + thread-count env vars (core split from cpu-layout.sh) on every login shell
 # and job runner entry point that uses bash -l / bash --login.
+COPY cpu-layout.sh /usr/local/lib/cpu-layout.sh
 COPY cgroup-threads.sh /etc/profile.d/cgroup-threads.sh
 
 # Kills shells/zellij clients left by disconnected `kubectl exec` sessions;
 # run from .bashrc on each new exec login (see extend-bashrc.sh).
 COPY reap-stale-exec.sh /usr/local/bin/reap-stale-exec
 RUN chmod 0755 /usr/local/bin/reap-stale-exec
+
+# Single-node Slurm, started at boot by pre_start.sh. The prolog sets thread
+# counts to each job's CPU count. The munge key is generated per pod at boot
+# (the apt package's key would be shared by every pod from this image).
+COPY slurm-boot.sh /usr/local/bin/slurm-boot
+COPY slurm-task-prolog.sh /usr/local/lib/slurm-task-prolog.sh
+RUN chmod 0755 /usr/local/bin/slurm-boot /usr/local/lib/slurm-task-prolog.sh
 
 # Claude chat logs (~/.claude/projects, history.jsonl) move to /workspace/claude
 # and are symlinked back at every boot, when a volume is mounted there.
@@ -59,11 +70,8 @@ RUN cat /tmp/extend-bashrc.sh >> /root/.bashrc && rm /tmp/extend-bashrc.sh
 # volume-only-for-data filesystem pattern, so pod work follows it.
 COPY CLAUDE.md /root/.claude/CLAUDE.md
 
-# GPU arbitration is flock on /root/.locks/gpuN (see CLAUDE.md "GPUs: locks only").
-RUN mkdir -p /root/.locks
-
-# Tells the Claude Code session that owns a job when its GPU lock sits on an
-# idle or underused card, or when it uses a card without the lock. Started from
+# Tells the Claude Code session that owns a Slurm job when the GPU it holds sits
+# idle or underused, or when a process uses a GPU that no job holds. Started from
 # .bashrc (extend-bashrc.sh); the hook lives next to the daemon, which installs it.
 COPY gpu-lock-monitor.py gpu-lock-hook.sh /opt/gpu-lock-monitor/
 RUN chmod 0755 /opt/gpu-lock-monitor/gpu-lock-monitor.py \

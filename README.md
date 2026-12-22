@@ -1,12 +1,10 @@
 # RunPod images (d-laub)
 
-One repo, multiple **flavors** of RunPod docker images (which also run
-unchanged on CoreWeave — see [`coreweave/`](coreweave)). Each flavor lives in
-its own subdirectory with its own `Dockerfile` + supporting scripts. CI matrix
-builds GPU and CPU variants of every flavor and pushes them to
+One RunPod docker image (which also runs unchanged on CoreWeave — see
+[`coreweave/`](coreweave)), built in GPU and CPU variants and pushed to
 `ghcr.io/d-laub/runpod-image:*`.
 
-## Flavors
+## Layout
 
 ### [`generic/`](generic) — project-agnostic dev pod
 
@@ -17,30 +15,18 @@ dlaub-togo shell + pixi globals + Claude tooling + RunPod secret wiring
 GitHub, not on a volume. Does **not** clone any repo or fetch any data — bring
 your own. See [`generic/README.md`](generic/README.md) for template secrets.
 
-### [`gvf-germ-som/`](gvf-germ-som) — gvf-germ-som development pods
-
-`:gvf-germ-som-gpu` / `:gvf-germ-som-cpu`.
-
-Same generic base, plus an idempotent first-shell bootstrap that clones
-[standardmodelbio/gvf-germ-som](https://github.com/standardmodelbio/gvf-germ-som),
-runs `pixi install` for the matching CUDA env, `dvc pull` for hg38 + .gvl
-data, and rclones the cross-project `mmrf.svar` as a sibling of the `.gvl`
-directories. See [`gvf-germ-som/README.md`](gvf-germ-som/README.md).
-
 ### [`coreweave/`](coreweave) — running on CoreWeave
 
-Not a flavor (no image of its own): Kubernetes manifests that run `:gpu` on a
+No image of its own: Kubernetes manifests that run `:gpu` on a
 CoreWeave node, with a Secret in place of RunPod template secrets and a
 `shared-vast` PVC as `/workspace`. See [`coreweave/README.md`](coreweave/README.md).
 
 ## Tag matrix
 
-| Flavor          | Variant | Moving tags                      | Immutable tag                     |
+| Image           | Variant | Moving tags                      | Immutable tag                     |
 |-----------------|---------|----------------------------------|-----------------------------------|
 | generic         | GPU     | `latest` (default branch), `gpu` | `gpu-<build_id>`                  |
 | generic         | CPU     | `cpu`                            | `cpu-<build_id>`                  |
-| gvf-germ-som    | GPU     | `gvf-germ-som-gpu`               | `gvf-germ-som-gpu-<build_id>`     |
-| gvf-germ-som    | CPU     | `gvf-germ-som-cpu`               | `gvf-germ-som-cpu-<build_id>`     |
 
 `build_id` is `<repo-sha7>-t<dlaub-togo-sha7>` — it names **both** inputs that
 determine image content. That is what keeps the tag immutable: because upstream
@@ -48,11 +34,11 @@ determine image content. That is what keeps the tag immutable: because upstream
 [CI](#ci)), a tag keyed on the repo SHA alone would silently change content
 under anyone who pinned it.
 
-Branch pushes also publish `<branch>-gpu` / `<branch>-cpu`.
+Only pushes to `main`/`master` build and publish. To publish a branch image, run `gh workflow run docker-image.yml --ref <branch>` (`workflow_dispatch`), which publishes `<branch>-gpu` / `<branch>-cpu`.
 
 ## Build locally
 
-Each flavor has its own build context — the subdirectory IS the docker context:
+`generic/` is the docker build context:
 
 ```bash
 # generic GPU
@@ -64,11 +50,11 @@ docker build \
   -t ghcr.io/d-laub/runpod-image:gpu \
   generic/
 
-# gvf-germ-som CPU
+# generic CPU
 docker build \
   --build-arg BASE_IMAGE=runpod/base:1.0.3-ubuntu2404 \
-  -t ghcr.io/d-laub/runpod-image:gvf-germ-som-cpu \
-  gvf-germ-som/
+  -t ghcr.io/d-laub/runpod-image:cpu \
+  generic/
 ```
 
 `DLAUB_TOGO_REF` defaults to `main` locally; CI always pins a resolved SHA.
@@ -88,12 +74,8 @@ in four stages:
 3. **`generic`** (`needs: [test, resolve]`) — builds the base GPU/CPU images and
    pushes `:latest` / `:gpu` / `:cpu` plus the immutable `:{gpu,cpu}-<build_id>`
    tag. The resolved upstream SHA is passed as the `DLAUB_TOGO_REF` build-arg.
-4. **`flavors`** (`needs: generic`) — each flavor is built `FROM` the matching
-   per-build generic tag, so flavors never re-implement the base.
 
-PRs build but don't push; on a PR the flavors build `FROM` the last `main`
-generic image (since this commit's generic isn't pushed). GHA cache is scoped
-per `(flavor, variant)`.
+PRs build but don't push. GHA cache is scoped per variant.
 
 ### Rebuilding when the shell environment changes
 
@@ -115,15 +97,8 @@ Triggering alone is not enough — the install is a single `RUN` layer, so witho
 republish the old shell environment. Pinning the SHA is what makes the rebuild
 real.
 
-## Adding a new flavor (DRY)
+## Project-specific images
 
-Flavors layer on top of generic — don't duplicate the base.
-
-1. Create `<flavor>/` with a `Dockerfile` that starts
-   `ARG BASE_IMAGE=ghcr.io/d-laub/runpod-image:gpu` / `FROM ${BASE_IMAGE}`, plus
-   only the project-specific layers (see `gvf-germ-som/` as the template).
-2. Add the directory name to the `flavor` list in the **`flavors`** matrix in
-   `.github/workflows/docker-image.yml`. The directory name is both the build
-   context and the tag prefix, and both variants are generated for you.
-3. Pick a directory name that doesn't collide with `:gpu` / `:cpu` (those belong
-   to `generic`), e.g. `my-project/` → `:my-project-gpu`.
+Layer them on top of this one instead of duplicating it: start the
+`Dockerfile` with `FROM ghcr.io/d-laub/runpod-image:gpu-<build_id>` (the
+immutable tag) and add only the project's layers.

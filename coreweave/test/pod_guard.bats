@@ -217,6 +217,37 @@ wait_state() {
     [ "$st" = SSS ]
 }
 
+# Starts the five Slurm daemons plus a "python" job process (what slurmstepd
+# runs), sets free space to $1 %, and checks the job stops and the daemons don't.
+slurm_daemons_spared_at() {
+    mkdir "$TMPD/spared"
+    pids=()
+    for c in slurmctld slurmd slurmstepd slurmscriptd munged; do
+        make_sleeper "$TMPD/spared/$c"
+        "$TMPD/spared/$c" 1000 >/dev/null 2>&1 3>&- &
+        pids+=($!)
+        echo "$!" >>"$TMPD/pids"
+    done
+    make_sleeper "$TMPD/spared/python"
+    "$TMPD/spared/python" 1000 >/dev/null 2>&1 3>&- &
+    job=$!
+    echo "$job" >>"$TMPD/pids"
+    start_guard
+    set_free "$1"
+    wait_state "$job" T
+    st=$(for p in "${pids[@]}"; do state "$p"; done | tr -d '\n')
+    kill "${pids[@]}" "$job"
+    [ "$st" = SSSSS ]
+}
+
+@test "Slurm daemons are never paused, jobs are" {
+    slurm_daemons_spared_at 6
+}
+
+@test "Slurm daemons are never paused at the critical level either, jobs are" {
+    slurm_daemons_spared_at 5
+}
+
 @test "Claude Code binary (comm is its version) is never paused" {
     # The native install runs ~/.local/share/claude/versions/<version>, so comm
     # is e.g. "2.1.340". A copy of bash under that path has the same comm and exe.

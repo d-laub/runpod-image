@@ -32,6 +32,9 @@
 # Spared, so you can still log in and clean up: PID 1, sshd, shells,
 # tmux/screen/zellij/aoe, editor remote servers, pagers/editors/monitors, and
 # Claude Code and agy sessions, so agents can read the pause notice and act on it.
+# Also the Slurm daemons (slurmctld, slurmd, slurmstepd, slurmscriptd, munged), at both levels:
+# a frozen slurmd gets the node marked DOWN, and scancel needs slurmstepd to kill
+# a job. The job processes under slurmstepd are paused like any other work.
 # Commands started after the pause (rm, dvc gc, kill) run normally; only if a
 # tripped resource falls STEP_PCT below the most it has had since the guard last
 # paused does the guard pause again, which catches new writers (e.g. a shell
@@ -42,8 +45,9 @@
 # Spared processes can still fill the disk: on 2026-12-19 an agy swarm kept
 # launching data copies through a pause until the kubelet evicted the pod. So a
 # disk can also have a critical level, just above the eviction line, where the
-# guard pauses everything except PID 1, sshd, terminal multiplexers and
-# interactive login shells (session leaders on a terminal), agents included.
+# guard pauses everything except PID 1, sshd, terminal multiplexers,
+# interactive login shells (session leaders on a terminal) and the Slurm
+# daemons, agents included.
 #
 # Thresholds are percent free (headroom), decimals allowed. Margins were sized
 # from rates measured on an rtxp6000-8x node, polled every 0.5 s:
@@ -92,12 +96,14 @@ claude_settings=${_POD_GUARD_CLAUDE_SETTINGS:-$HOME/.claude/settings.json}
 agy_hooks=${_POD_GUARD_AGY_HOOKS:-$HOME/.gemini/config/hooks.json}
 hook="$(cd "${BASH_SOURCE[0]%/*}" && pwd)/claude-hook.sh"
 
-spared_comm='^(bash|sh|dash|zsh|fish|sshd|sshd-session|tmux.*|screen|SCREEN|zellij|aoe|sleep|claude|agy|less|vim|nvim|top|htop|btop|nvtop|watch)$'
+spared_comm='^(bash|sh|dash|zsh|fish|sshd|sshd-session|tmux.*|screen|SCREEN|zellij|aoe|sleep|claude|agy|less|vim|nvim|top|htop|btop|nvtop|watch|slurmctld|slurmd|slurmstepd|slurmscriptd|munged)$'
+# Slurm's daemons are spared so a pause never freezes the scheduler; the job
+# processes under slurmstepd are paused like any other work.
 # Claude Code's native binary is named by its version (~/.local/share/claude/
 # versions/2.1.340), so its comm is "2.1.340", never "claude": match the path.
 spared_exe='/\.(vscode-server|cursor-server|zed_server)/|zed-remote-server|/claude/versions/'
 # Spared even at a critical level; shells only as interactive login shells.
-critical_comm='^(sshd|sshd-session|tmux.*|screen|SCREEN|zellij)$'
+critical_comm='^(sshd|sshd-session|tmux.*|screen|SCREEN|zellij|slurmctld|slurmd|slurmstepd|slurmscriptd|munged)$'
 shell_comm='^(bash|sh|dash|zsh|fish)$'
 
 log() { printf 'pod-guard: %s\n' "$*"; }
