@@ -59,6 +59,22 @@ for line in deferred:
 out = pathlib.Path.home() / ".local/share/runpod-image/deferred-skills.sh"
 out.parent.mkdir(parents=True, exist_ok=True)
 out.write_text("set -uo pipefail\n" + "".join(f"{l}\n" for l in deferred))
+# agent-of-empires' installer asks the GitHub API for its latest release with no
+# token, and CI runners share one rate limit, so it 403s often. With a token
+# (CI passes one as the BuildKit secret gh_token), resolve the tag here and pin
+# it with --version. The token stays in this process; nothing else sees it.
+token_file = pathlib.Path("/run/secrets/gh_token")
+aoe = "agent-of-empires/agent-of-empires/main/scripts/install.sh | bash\n"
+if token_file.is_file() and token_file.read_text().strip() and aoe in new:
+    import json, urllib.request
+    req = urllib.request.Request(
+        "https://api.github.com/repos/agent-of-empires/agent-of-empires/releases/latest",
+        headers={"Authorization": f"Bearer {token_file.read_text().strip()}",
+                 "Accept": "application/vnd.github+json"})
+    tag = json.load(urllib.request.urlopen(req, timeout=30))["tag_name"]
+    assert re.fullmatch(r"[\w.+-]+", tag), f"unexpected aoe tag {tag!r}"
+    new = new.replace(aoe, aoe[:-1] + f" -s -- --version {tag}\n")
+    print(f"dlaub-togo: pinning agent-of-empires to {tag}")
 p.write_text(new)
 PY
 
