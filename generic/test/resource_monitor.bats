@@ -65,13 +65,34 @@ EOF
     echo "$last $id 0 0 0" >>"$TMPD/pids"
 }
 
+# cpu_job <id> <sess> <cpus/task> <tres> <cmd...>: a running job with one process
+# running <cmd> in that session and CPU/memory facts for Slurm. Sets $last.
+cpu_job() {
+    local id=$1 sess=$2 cpt=$3 tres=$4
+    shift 4
+    env CLAUDE_CODE_SESSION_ID="$sess" "$@" 3>&- &
+    last=$!
+    pids+=($last)
+    cat >>"$TMPD/jobs" <<EOF
+JobId=$id JobName=test
+   JobState=RUNNING Reason=None Dependency=(null)
+   StartTime=2020-01-01T00:00:00 EndTime=Unknown Deadline=N/A
+   NumNodes=1 NumCPUs=$cpt NumTasks=1 CPUs/Task=$cpt
+   TRES=$tres
+
+EOF
+    echo "$last $id 0 0 0" >>"$TMPD/pids"
+}
+
+mem_config() { printf 'reserve_mib=4096\npool_mib=1000000\ndef_mem_per_cpu_mib=2048\n' >"$TMPD/mem-config"; }
+
 # on_card <gpu uuid> <pid>: report pid as a process on that card.
 on_card() { echo "$1, $2, 1000" >>"$TMPD/apps"; }
 
 monitor() {
     env _RES_MON_SCONTROL="$TMPD/scontrol" _RES_MON_SMI="$TMPD/smi" \
         _RES_MON_CLAUDE_SETTINGS="$TMPD/settings.json" _RES_MON_AGY_HOOKS="$TMPD/gemini/config/hooks.json" \
-        _RES_MON_TICKS=3 "$@" python3 "$MON" run --dir "$TMPD/run" --interval 0 --grace 0 --outside-grace 0 $FLAGS
+        _RES_MON_MEM_CONFIG="$TMPD/mem-config" _RES_MON_TICKS=3 "$@" python3 "$MON" run --dir "$TMPD/run" --interval 0 --grace 0 --outside-grace 0 $FLAGS
 }
 
 kinds() { python3 -c 'import json, sys; print(" ".join(f"{a["kind"]}:{a["gpu"]}" for a in map(json.loads, open(sys.argv[1]))))' "$1"; }
@@ -386,4 +407,76 @@ EOF
     run python3 "$MON" status --dir "$TMPD/run"
     [ "$status" -eq 0 ]
     [[ $output == *"no GPUs"* ]]
+}
+
+@test "cpu-idle end to end" {
+    cpu_job 9 sess-c 4 cpu=4,mem=8192M,node=1 sleep 300
+    sleep 300 3>&- &
+    pids+=($!)
+    echo "$! 9 0 0 0" >>"$TMPD/pids"
+    FLAGS="--interval 0.1 --window 0.5" monitor _RES_MON_TICKS=10
+    grep -q '"kind": "cpu-idle"' "$TMPD/run/alerts/sess-c.jsonl"
+    grep -q '"cores_alloc": 4' "$TMPD/run/alerts/sess-c.jsonl"
+}
+
+@test "mem-over end to end" {
+    mem_config
+    cpu_job 9 sess-m 1 cpu=1,mem=1M,node=1 python3 -c 'b=bytearray(b"x")*(64<<20); import time; time.sleep(60)'
+    sleep 1
+    FLAGS="--interval 0.1 --mem-interval 0.1 --mem-over-grace 0.3" monitor _RES_MON_TICKS=10
+    grep -q '"kind": "mem-over"' "$TMPD/run/alerts/sess-m.jsonl"
+    grep -q '"mem_reserved_mib": 1,' "$TMPD/run/alerts/sess-m.jsonl"
+}
+
+@test "mem: no reservation skips memory, CPU is still judged" {
+    mem_config
+    cpu_job 9 sess-m 4 cpu=4,node=1 python3 -c 'b=bytearray(b"x")*(64<<20); import time; time.sleep(60)'
+    sleep 1
+    FLAGS="--interval 0.1 --mem-interval 0.1 --mem-over-grace 0.3 --window 0.5" monitor _RES_MON_TICKS=10
+    ! grep -q '"kind": "mem' "$TMPD/run/alerts/sess-m.jsonl"
+    grep -q '"kind": "cpu-idle"' "$TMPD/run/alerts/sess-m.jsonl"
+}
+
+@test "mem: unreadable smaps raises no alert and no traceback" {
+    mem_config
+    mkdir "$TMPD/proc"
+    cpu_job 9 sess-m 1 cpu=1,mem=1M,node=1 python3 -c 'b=bytearray(b"x")*(64<<20); import time; time.sleep(60)'
+    sleep 1
+    FLAGS="--interval 0.1 --mem-interval 0.1 --mem-over-grace 0.3" run monitor _RES_MON_TICKS=10 _RES_MON_PROC="$TMPD/proc"
+    [ "$status" -eq 0 ]
+    [[ $output != *Traceback* ]]
+    [ ! -e "$TMPD/run/alerts/sess-m.jsonl" ] || ! grep -q '"kind": "mem' "$TMPD/run/alerts/sess-m.jsonl"
+}
+
+@test "cpu: a vanished pid does not stop the monitor" {
+    cpu_job 9 sess-c 4 cpu=4,mem=8192M,node=1 sleep 300
+    sleep 300 3>&- &
+    dead=$!
+    pids+=($dead)
+    echo "$dead 9 0 0 0" >>"$TMPD/pids"
+    FLAGS="--interval 0.1 --window 0.5" monitor _RES_MON_TICKS=15 >"$TMPD/log" 2>&1 &
+    mon=$!
+    sleep 0.6
+    kill "$dead"
+    wait "$mon"
+    ! grep -q Traceback "$TMPD/log"
+    python3 -c 'import json, sys, time; assert time.time() - json.load(open(sys.argv[1]))["time"] < 5' "$TMPD/run/status.json"
+    grep -q '"kind": "cpu-idle"' "$TMPD/run/alerts/sess-c.jsonl"
+}
+
+@test "status shows the job table" {
+    mem_config
+    cpu_job 9 sess-c 4 cpu=4,mem=8192M,node=1 sleep 300
+    FLAGS="--interval 0.05 --window 0.5" monitor
+    run env _RES_MON_MEM_CONFIG="$TMPD/mem-config" python3 "$MON" status --dir "$TMPD/run"
+    [ "$status" -eq 0 ]
+    [[ $output == *"reserve 4.0 GiB"* ]]
+    row=$(printf '%s\n' "${lines[@]}" | grep '^ *9 ')
+    [[ $row == *"sess-c"*"4/0.0"*"8.0/"* ]]
+    [ "$(printf '%s\n' "${lines[@]}" | grep -c '^ *9 ')" -eq 1 ]
+}
+
+@test "the unit tests pass" {
+    run python3 -m unittest "$DIR/test/resource_monitor_unit.py"
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
 }
