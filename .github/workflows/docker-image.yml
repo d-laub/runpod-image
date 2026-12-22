@@ -3,8 +3,9 @@ name: Docker image
 # Builds run on changes to this repo AND on changes to the upstream shell
 # environment (d-laub/dlaub-togo), which the generic image installs at build
 # time:
-#   - schedule            — daily poll; needs no cross-repo credentials, and is
-#                           a true no-op when upstream hasn't moved.
+#   - schedule            — daily poll; needs no cross-repo credentials, and
+#                           builds nothing when upstream hasn't moved (it only
+#                           re-points the moving tags).
 #   - repository_dispatch — instant path, fired by a workflow in dlaub-togo.
 on:
   push:
@@ -54,16 +55,20 @@ jobs:
     outputs:
       togo_sha: ${{ steps.togo.outputs.sha }}
       build_id: ${{ steps.togo.outputs.build_id }}
-      changed: ${{ steps.probe.outputs.changed }}
+      exists: ${{ steps.probe.outputs.exists }}
       is_default: ${{ steps.branch.outputs.is_default }}
+      can_push: ${{ steps.branch.outputs.can_push }}
     steps:
       - name: Image name (Docker requires lowercase)
         run: echo "IMAGE_NAME=${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
 
-      # build_id addresses an image by BOTH of its inputs, so a per-commit tag
-      # stays immutable even though upstream can now trigger a rebuild of the
-      # same repo commit.
-      - name: Resolve dlaub-togo HEAD
+      - uses: actions/checkout@v4
+
+      # build_id addresses an image by its inputs, not by commit: the build
+      # context (generic/), this workflow (base images, build args) and the
+      # dlaub-togo commit. A PR's merge commit has a new sha but, unless main
+      # moved meanwhile, the same inputs, so main can reuse the PR's image.
+      - name: Resolve dlaub-togo HEAD and the build id
         id: togo
         run: |
           sha=$(git ls-remote https://github.com/d-laub/dlaub-togo.git refs/heads/main | cut -f1)
@@ -72,7 +77,8 @@ jobs:
             exit 1
           fi
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
-          echo "build_id=${GITHUB_SHA::7}-t${sha::7}" >> "$GITHUB_OUTPUT"
+          inputs=$(git rev-parse HEAD:generic HEAD:.github/workflows/docker-image.yml | sha1sum | cut -c1-10)
+          echo "build_id=${inputs}-t${sha::7}" >> "$GITHUB_OUTPUT"
           echo "dlaub-togo main = $sha"
 
       - name: Log in to GitHub Container Registry
@@ -101,42 +107,41 @@ jobs:
           else
             echo "is_default=false" >> "$GITHUB_OUTPUT"
           fi
+          # A fork's PR gets a read-only token: it builds but cannot push.
+          if [ "${{ github.event_name }}" != "pull_request" ] \
+             || [ "${{ github.event.pull_request.head.repo.full_name }}" = "$REPO" ]; then
+            echo "can_push=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "can_push=false" >> "$GITHUB_OUTPUT"
+          fi
 
-      # Only the scheduled poll can be a no-op. Every other event means this
-      # repo (or a human) asked for a build, so it always builds.
-      - name: Has anything changed?
+      # Images with this build id already pushed (by a PR, or an earlier run
+      # with the same inputs) are not built again: `promote` retags them.
+      # A probe failure counts as "absent": a false negative costs one cached
+      # build, a false positive would skip a needed one.
+      - name: Is this build id already pushed?
         id: probe
         env:
           BUILD_ID: ${{ steps.togo.outputs.build_id }}
         run: |
-          if [ "${{ github.event_name }}" != "schedule" ]; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          # A probe failure is treated as "absent" — a false negative costs one
-          # fully-cached build, a false positive would skip a needed rebuild.
-          missing=0
+          exists=true
           for variant in gpu cpu; do
             tag="ghcr.io/${IMAGE_NAME}:${variant}-${BUILD_ID}"
             if docker buildx imagetools inspect "$tag" >/dev/null 2>&1; then
               echo "present: $tag"
             else
               echo "absent:  $tag"
-              missing=1
+              exists=false
             fi
           done
-          if [ "$missing" = "1" ]; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-            echo "Nothing new upstream — skipping build."
-          fi
+          echo "exists=$exists" >> "$GITHUB_OUTPUT"
 
   # The image. Owns the bare :latest/:gpu/:cpu tags and an immutable
-  # per-build :{gpu,cpu}-<build_id> tag to pin to.
+  # per-build :{gpu,cpu}-<build_id> tag to pin to. A PR pushes only the
+  # build-id tag, so merging it to main needs no rebuild (see `promote`).
   generic:
     needs: [test, resolve]
-    if: needs.resolve.outputs.changed == 'true'
+    if: needs.resolve.outputs.exists != 'true'
     concurrency:
       group: docker-image-${{ github.workflow }}-${{ github.ref }}-generic-${{ matrix.variant }}
       cancel-in-progress: true
@@ -176,11 +181,11 @@ jobs:
           images: ghcr.io/${{ env.IMAGE_NAME }}
           # The branch tag carries the variant suffix: without it both matrix
           # legs would race to publish the same `:main` tag. The shared
-          # :gpu/:cpu and build-id tags are default-branch only, so a
-          # workflow_dispatch from a feature branch publishes just its own tag.
+          # :gpu/:cpu tags are default-branch only. The build-id tag is
+          # content-addressed, so every push publishes it, PRs included.
           tags: |
             type=raw,value=${{ matrix.variant }},enable=${{ needs.resolve.outputs.is_default }}
-            type=raw,value=${{ matrix.variant }}-${{ needs.resolve.outputs.build_id }},enable=${{ needs.resolve.outputs.is_default }}
+            type=raw,value=${{ matrix.variant }}-${{ needs.resolve.outputs.build_id }}
             type=ref,event=branch,suffix=-${{ matrix.variant }}
             ${{ matrix.extra_tags }}
 
@@ -188,7 +193,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: generic
-          push: ${{ github.event_name != 'pull_request' }}
+          push: ${{ needs.resolve.outputs.can_push == 'true' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
@@ -200,3 +205,39 @@ jobs:
             gh_token=${{ secrets.DLAUB_ACTIONS }}
           cache-from: type=gha,scope=generic-${{ matrix.variant }}
           cache-to: type=gha,mode=max,scope=generic-${{ matrix.variant }}
+
+  # Points the moving tags at an image already pushed under this build id,
+  # instead of rebuilding it. Copies manifests only: seconds, no build.
+  promote:
+    needs: [test, resolve]
+    if: needs.resolve.outputs.exists == 'true' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [gpu, cpu]
+    steps:
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Retag ${{ matrix.variant }}-${{ needs.resolve.outputs.build_id }}
+        env:
+          VARIANT: ${{ matrix.variant }}
+          BUILD_ID: ${{ needs.resolve.outputs.build_id }}
+          IS_DEFAULT: ${{ needs.resolve.outputs.is_default }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          # Same tags the build job would publish (docker/metadata-action
+          # sanitizes the branch name the same way: / becomes -).
+          tags=(-t "${image}:${BRANCH//\//-}-${VARIANT}")
+          if [ "$IS_DEFAULT" = "true" ]; then
+            tags+=(-t "${image}:${VARIANT}")
+            [ "$VARIANT" = "gpu" ] && tags+=(-t "${image}:latest")
+          fi
+          docker buildx imagetools create "${tags[@]}" "${image}:${VARIANT}-${BUILD_ID}"
+          echo "retagged ${image}:${VARIANT}-${BUILD_ID} -> ${tags[*]}"
