@@ -23,10 +23,10 @@ permissions:
   packages: write
 
 jobs:
-  # Shell test suite. This GATES the image build rather than running alongside
-  # it: cgroup-threads.sh is installed to /etc/profile.d/, so a regression in it
-  # breaks every login shell of every pod started from these images. Publishing
-  # that and finding out later is worse than a red build.
+  # Shell test suite. It runs alongside the image build but GATES `promote`:
+  # cpu-layout.sh is installed to /etc/profile.d/, so a regression in it breaks
+  # every login shell of every pod started from these images. Publishing that
+  # under :gpu and finding out later is worse than a red build.
   test:
     runs-on: ubuntu-latest
     steps:
@@ -136,11 +136,13 @@ jobs:
           done
           echo "exists=$exists" >> "$GITHUB_OUTPUT"
 
-  # The image. Owns the bare :latest/:gpu/:cpu tags and an immutable
-  # per-build :{gpu,cpu}-<build_id> tag to pin to. A PR pushes only the
-  # build-id tag, so merging it to main needs no rebuild (see `promote`).
+  # The image. Pushes only the immutable, content-addressed
+  # :{gpu,cpu}-<build_id> tag; `promote` moves :latest/:gpu/:cpu onto it once
+  # `test` passes. Not gating the build on `test` lets the two run in
+  # parallel: an image whose tests fail is pushed under its id tag but never
+  # promoted (a rerun with the same inputs finds it and only re-runs test).
   generic:
-    needs: [test, resolve]
+    needs: [resolve]
     if: needs.resolve.outputs.exists != 'true'
     concurrency:
       group: docker-image-${{ github.workflow }}-${{ github.ref }}-generic-${{ matrix.variant }}
@@ -152,11 +154,8 @@ jobs:
         include:
           - variant: gpu
             base_image: runpod/base:1.0.3-cuda1281-ubuntu2404
-            # The GPU image is the default, so it alone owns bare :latest.
-            extra_tags: type=raw,value=latest,enable=${{ needs.resolve.outputs.is_default }}
           - variant: cpu
             base_image: runpod/base:1.0.3-ubuntu2404
-            extra_tags: ""
     steps:
       - uses: actions/checkout@v4
 
@@ -179,15 +178,8 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ghcr.io/${{ env.IMAGE_NAME }}
-          # The branch tag carries the variant suffix: without it both matrix
-          # legs would race to publish the same `:main` tag. The shared
-          # :gpu/:cpu tags are default-branch only. The build-id tag is
-          # content-addressed, so every push publishes it, PRs included.
           tags: |
-            type=raw,value=${{ matrix.variant }},enable=${{ needs.resolve.outputs.is_default }}
             type=raw,value=${{ matrix.variant }}-${{ needs.resolve.outputs.build_id }}
-            type=ref,event=branch,suffix=-${{ matrix.variant }}
-            ${{ matrix.extra_tags }}
 
       - name: Build and push
         uses: docker/build-push-action@v6
@@ -203,14 +195,25 @@ jobs:
           # shared anonymous rate limit (403) on hosted runners.
           secrets: |
             gh_token=${{ secrets.DLAUB_ACTIONS }}
-          cache-from: type=gha,scope=generic-${{ matrix.variant }}
-          cache-to: type=gha,mode=max,scope=generic-${{ matrix.variant }}
+          # Cache in GHCR, not the GHA cache: the image's own layers are pushed
+          # to GHCR anyway, so exporting the cache there mostly reuses them,
+          # whereas the GHA cache API re-uploads every new layer (~6 min of a
+          # ~10 min build). A fork PR can't push, so it only reads the cache.
+          cache-from: type=registry,ref=ghcr.io/${{ env.IMAGE_NAME }}:buildcache-${{ matrix.variant }}
+          cache-to: ${{ needs.resolve.outputs.can_push == 'true' && format('type=registry,ref=ghcr.io/{0}:buildcache-{1},mode=max,image-manifest=true,oci-mediatypes=true', env.IMAGE_NAME, matrix.variant) || '' }}
 
-  # Points the moving tags at an image already pushed under this build id,
-  # instead of rebuilding it. Copies manifests only: seconds, no build.
+  # The only job that moves tags: points :latest/:gpu/:cpu (default branch)
+  # and <branch>-<variant> at the image pushed under this build id, whether
+  # `generic` just built it or an earlier run (e.g. the PR) did. Copies
+  # manifests only: seconds. Runs only once `test` passed.
   promote:
-    needs: [test, resolve]
-    if: needs.resolve.outputs.exists == 'true' && github.event_name != 'pull_request'
+    needs: [test, resolve, generic]
+    if: >-
+      always()
+      && needs.test.result == 'success'
+      && needs.resolve.result == 'success'
+      && (needs.generic.result == 'success' || needs.generic.result == 'skipped')
+      && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -232,8 +235,8 @@ jobs:
           BRANCH: ${{ github.ref_name }}
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
-          # Same tags the build job would publish (docker/metadata-action
-          # sanitizes the branch name the same way: / becomes -).
+          # Branch tag with the variant suffix (both legs would otherwise race
+          # for one `:main` tag); / in a branch name becomes -.
           tags=(-t "${image}:${BRANCH//\//-}-${VARIANT}")
           if [ "$IS_DEFAULT" = "true" ]; then
             tags+=(-t "${image}:${VARIANT}")

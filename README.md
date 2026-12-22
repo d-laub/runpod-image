@@ -64,24 +64,25 @@ docker build \
 [`.github/workflows/docker-image.yml`](.github/workflows/docker-image.yml) runs
 in four jobs:
 
-1. **`test`** — runs `bats generic/test/`. This **gates** the image build:
-   `cgroup-threads.sh` ships to `/etc/profile.d/`, so a regression in it breaks
-   every login shell of every pod started from these images.
-2. **`resolve`** — resolves `d-laub/dlaub-togo@main` to a commit SHA and derives
+1. **`test`**: runs `bats generic/test/ coreweave/test/`. It runs alongside the
+   image build but **gates** `promote`: `cpu-layout.sh` ships to
+   `/etc/profile.d/`, so a regression in it breaks every login shell of every
+   pod started from these images.
+2. **`resolve`**: resolves `d-laub/dlaub-togo@main` to a commit SHA, derives
    `build_id`, then probes GHCR for `:{gpu,cpu}-<build_id>`.
-3. **`generic`** (`needs: [test, resolve]`, only if either image is missing) —
-   builds the GPU/CPU images and pushes the immutable `:{gpu,cpu}-<build_id>`
-   tag, plus `:latest` / `:gpu` / `:cpu` on the default branch. The resolved
-   upstream SHA is passed as the `DLAUB_TOGO_REF` build-arg.
-4. **`promote`** (only if both images exist, never on PRs) — points the moving
-   tags at the existing `:{gpu,cpu}-<build_id>` with
-   `docker buildx imagetools create`. No build; takes seconds.
+3. **`generic`** (only if either image is missing): builds the GPU/CPU images
+   and pushes only the immutable `:{gpu,cpu}-<build_id>` tag. The resolved
+   upstream SHA is passed as the `DLAUB_TOGO_REF` build-arg. The build cache
+   lives in GHCR as `:buildcache-{gpu,cpu}`.
+4. **`promote`** (after `test` passes, never on PRs): points `:latest` / `:gpu`
+   / `:cpu` (default branch) and `<branch>-{gpu,cpu}` at that image with
+   `docker buildx imagetools create`. No build; takes seconds. It is the only
+   job that moves tags.
 
 PRs from this repo push only `:{gpu,cpu}-<build_id>`. Merging one to `main`
 then promotes those images instead of rebuilding, as long as `main` and
 `dlaub-togo` haven't moved since the PR's last build (the PR is built on its
-merge with `main`). Fork PRs build without pushing. GHA cache is scoped per
-variant.
+merge with `main`). Fork PRs build without pushing.
 
 ### Rebuilding when the shell environment changes
 
