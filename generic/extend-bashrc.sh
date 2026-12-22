@@ -86,8 +86,9 @@ if [[ $- == *i* && $PPID == 0 && -z ${ZELLIJ:-} && -x /usr/local/bin/reap-stale-
     /usr/local/bin/reap-stale-exec "$$"
 fi
 
-# One gpu-lock-monitor per pod (it exits at once if one runs): it tells agents
-# whose Slurm job holds an underused GPU. GPU pods only.
-if [[ $- == *i* ]] && command -v nvidia-smi >/dev/null 2>&1 && [[ -x /usr/local/bin/gpu-lock-monitor ]]; then
-    (/usr/local/bin/gpu-lock-monitor start >/dev/null 2>&1 &)
+# One resource-monitor per pod (it exits at once if one runs): it tells agents
+# whose Slurm job holds an underused GPU. Pods with Slurm only; without
+# nvidia-smi it samples no GPUs.
+if [[ $- == *i* ]] && command -v scontrol >/dev/null 2>&1 && [[ -x /usr/local/bin/resource-monitor ]]; then
+    (/usr/local/bin/resource-monitor start >/dev/null 2>&1 &)
 fi

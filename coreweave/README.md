@@ -63,7 +63,7 @@ Slurm runs inside the pod and shares its CPUs and GPUs between your shells
 and your jobs. With 32 or more usable cores, shells get the first 8 and no
 GPU; jobs get the rest (see `generic/CLAUDE.md`, "Compute: Slurm only"). Look
 with `sinfo` (the node and its resources), `squeue` (running and queued jobs)
-and `gpu-lock-monitor status` (each GPU and the job holding it). Start work with
+and `resource-monitor status` (each GPU and the job holding it). Start work with
 `srun -c N [--gres=gpu:K] cmd` or `sbatch`; `scancel <jobid>` stops a job.
 
 The pod has `CAP_SYS_PTRACE`, so `py-spy dump --pid <pid>` (and `py-spy top`,

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""gpu-lock-monitor: tell agents when a Slurm GPU job sits on an underused card.
+"""resource-monitor: tell agents when a Slurm job sits on an underused GPU.
 
 GPU arbitration on the pod is single-node Slurm (jobs request `--gres=gpu:N`;
 see CLAUDE.md). A job holding a card while it idles (CPU-bound phases, a data
@@ -7,26 +7,26 @@ loader starving the GPU, a finished job whose wrapper keeps the allocation)
 wastes the card for everyone. This daemon finds those jobs and tells the agent
 session (Claude Code or the Antigravity CLI, agy) that started them.
 
-Every GPU_MON_INTERVAL seconds it samples each card's utilization and maps each
+Every --interval seconds it samples each card's utilization and maps each
 card to the running Slurm job allocated it (`scontrol -d show job`, GRES index)
 and that job to its processes (`scontrol listpids`). A Claude Code job inherits
 CLAUDE_CODE_SESSION_ID and an agy job ANTIGRAVITY_ROOT_CONVERSATION_ID, so the
 job's process environment names the session that owns it. Once a card has been
-allocated for GPU_MON_GRACE seconds, its mean utilization over the last
-GPU_MON_WINDOW seconds is judged:
+allocated for --grace seconds, its mean utilization over the last
+--window seconds is judged:
 
     idle       no process on the card for the whole window
-    underused  mean utilization below GPU_MON_THRESH percent
+    underused  mean utilization below --gpu-thresh percent
     ok         otherwise
 
 A job with `--gres=gpu:2` holds two cards; each is judged on its own but both
 belong to the same job and session. It also flags processes that use a card
 without belonging to the job that holds it ("outside-slurm") for
-GPU_MON_UNLOCKED_GRACE seconds. If scontrol is missing or fails, nothing is judged
+--outside-grace seconds. If scontrol is missing or fails, nothing is judged
 and no timer advances until it answers again; `status` says Slurm is unavailable.
 
-An alert is appended, one JSON line, to $GPU_MON_DIR/alerts/<session>.jsonl and
-repeated every GPU_MON_REPEAT seconds while the problem lasts. gpu-lock-hook.sh
+An alert is appended, one JSON line, to <dir>/alerts/<session>.jsonl and
+repeated every --repeat seconds while the problem lasts. resource-monitor-hook.sh
 (installed next to this script) delivers it into that session. In Claude Code
 it wakes an idle agent through an asyncRewake hook, or adds it to the context of
 a working agent after its next tool call. agy hooks are synchronous, so there
@@ -38,28 +38,33 @@ user hooks.json (read when agy starts), and re-merges them if something
 rewrites either file. Jobs without a session (started from a human's shell) go
 to alerts/_unowned.jsonl.
 
-$GPU_MON_DIR/status.json holds the current per-card picture;
-`gpu-lock-monitor status` prints it as a table.
+<dir>/status.json holds the current per-card picture;
+`resource-monitor status` prints it as a table.
 
 Usage:
-    gpu-lock-monitor start    start the daemon in the background unless it runs
-    gpu-lock-monitor run      run in the foreground (one instance per pod)
-    gpu-lock-monitor status   print the per-card status table
+    resource-monitor start    start the daemon in the background unless it runs
+    resource-monitor run      run in the foreground (one instance per pod)
+    resource-monitor status   print the per-card status table
 
-Settings (environment), defaults in brackets:
-    GPU_MON_DIR (/run/gpu-lock-monitor)   alerts, status, log
-    GPU_MON_INTERVAL (5)                  seconds between samples
-    GPU_MON_WINDOW (600)                  seconds averaged
-    GPU_MON_GRACE (600)                   seconds a card is allocated before judging
-    GPU_MON_THRESH (50)                   percent utilization below which it alerts
-    GPU_MON_REPEAT (1800)                 seconds between repeats of one alert
-    GPU_MON_UNLOCKED_GRACE (120)          seconds before a use outside Slurm is flagged
+Settings (flags of `run` and `start`; `status` takes --dir), defaults in brackets:
+    --dir (/run/resource-monitor)   alerts, status, log
+    --interval (5)                  seconds between samples
+    --mem-interval (30)             seconds between memory samples
+    --window (600)                  seconds averaged
+    --grace (600)                   seconds a resource is allocated before judging
+    --gpu-thresh (50)               percent GPU utilization below which it alerts
+    --cpu-thresh (50)               percent of requested cores below which it alerts
+    --mem-thresh (50)               percent of reserved memory below which it alerts
+    --mem-over-grace (60)           seconds over the memory reservation before alerting
+    --repeat (1800)                 seconds between repeats of one alert
+    --outside-grace (120)           seconds before a use outside Slurm is flagged
 
-Test hooks: _GPU_MON_SMI (nvidia-smi command), _GPU_MON_SCONTROL (scontrol command), _GPU_MON_CLAUDE_SETTINGS
-(settings file), _GPU_MON_AGY_HOOKS (agy hooks.json), _GPU_MON_TICKS (stop after
+Test hooks: _RES_MON_SMI (nvidia-smi command), _RES_MON_SCONTROL (scontrol command), _RES_MON_CLAUDE_SETTINGS
+(settings file), _RES_MON_AGY_HOOKS (agy hooks.json), _RES_MON_TICKS (stop after
 this many samples).
 """
 
+import argparse
 import collections
 import dataclasses
 import fcntl
@@ -72,24 +77,36 @@ import sys
 import time
 
 env = os.environ.get
-DIR = env("GPU_MON_DIR", "/run/gpu-lock-monitor")
-INTERVAL = float(env("GPU_MON_INTERVAL", "5"))
-WINDOW = float(env("GPU_MON_WINDOW", "600"))
-GRACE = float(env("GPU_MON_GRACE", "600"))
-THRESH = float(env("GPU_MON_THRESH", "50"))
-REPEAT = float(env("GPU_MON_REPEAT", "1800"))
-UNLOCKED_GRACE = float(env("GPU_MON_UNLOCKED_GRACE", "120"))
-SMI = shlex.split(env("_GPU_MON_SMI", "nvidia-smi"))
-SCONTROL = shlex.split(env("_GPU_MON_SCONTROL", "scontrol"))
-SETTINGS = env("_GPU_MON_CLAUDE_SETTINGS", os.path.expanduser("~/.claude/settings.json"))
-AGY_HOOKS = env("_GPU_MON_AGY_HOOKS", os.path.expanduser("~/.gemini/config/hooks.json"))
-TICKS = int(env("_GPU_MON_TICKS", "0"))
-HOOK = os.path.join(os.path.dirname(os.path.realpath(__file__)), "gpu-lock-hook.sh")
+
+
+@dataclasses.dataclass(frozen=True)
+class Config:
+    dir: str = "/run/resource-monitor"
+    interval: float = 5
+    mem_interval: float = 30
+    window: float = 600
+    grace: float = 600
+    gpu_thresh: float = 50
+    cpu_thresh: float = 50
+    mem_thresh: float = 50
+    mem_over_grace: float = 60
+    repeat: float = 1800
+    outside_grace: float = 120
+
+
+CFG = Config()  # replaced by main() with the parsed flags
+SMI = shlex.split(env("_RES_MON_SMI", "nvidia-smi"))
+SCONTROL = shlex.split(env("_RES_MON_SCONTROL", "scontrol"))
+SETTINGS = env("_RES_MON_CLAUDE_SETTINGS", os.path.expanduser("~/.claude/settings.json"))
+AGY_HOOKS = env("_RES_MON_AGY_HOOKS", os.path.expanduser("~/.gemini/config/hooks.json"))
+TICKS = int(env("_RES_MON_TICKS", "0"))
+HOOK = os.path.join(os.path.dirname(os.path.realpath(__file__)), "resource-monitor-hook.sh")
+HOOK_NAMES = ("gpu-lock-hook.sh", "resource-monitor-hook.sh")  # the old name is migrated away
 SETTINGS_EVERY = 60  # seconds between checks that our hooks are still installed
 
 
 def log(msg):
-    print(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} gpu-lock-monitor: {msg}", flush=True)
+    print(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} resource-monitor: {msg}", flush=True)
 
 
 def read(path, mode="r"):
@@ -237,9 +254,9 @@ def owner(pids):
 # --- alerts ------------------------------------------------------------------
 
 def append_alert(alert):
-    os.makedirs(f"{DIR}/alerts", exist_ok=True)
+    os.makedirs(f"{CFG.dir}/alerts", exist_ok=True)
     name = re.sub(r"[^A-Za-z0-9_-]", "_", alert.get("session") or "_unowned")
-    fd = os.open(f"{DIR}/alerts/{name}.jsonl", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    fd = os.open(f"{CFG.dir}/alerts/{name}.jsonl", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
     try:
         os.write(fd, (json.dumps(alert) + "\n").encode())  # one O_APPEND write: no torn lines
     finally:
@@ -254,32 +271,32 @@ ADVICE = (
     "GPU job, feed the GPU faster, or run on CPU if the GPU isn't needed. If the job has long "
     "left and the fix is clear, `scancel` and resubmitting may pay off; otherwise fix the launch "
     "for next time. Don't touch other agents' jobs. Tell the user what you found. Live picture: "
-    "gpu-lock-monitor status"
+    "resource-monitor status"
 )
 
 
 def message(kind, gpu, job_id, pid, cmd, held_for, mean, span):
     proc = f"pid {pid}: {cmd}"
-    if kind == "outside-slurm":
-        return (f"gpu-lock-monitor: your process on GPU {gpu} ({proc}) has used the card for "
+    if kind == "gpu-outside-slurm":
+        return (f"resource-monitor: your process on GPU {gpu} ({proc}) has used the card for "
                 f"{dur(held_for)} OUTSIDE Slurm: no job holds it for this process. Other agents "
                 f"trust Slurm alone and may be scheduled onto this card. Relaunch it under "
                 f"`srun --gres=gpu:N ...` or `sbatch --gres=gpu:N ...` (Slurm sets "
                 f"CUDA_VISIBLE_DEVICES; never set it yourself) and tell the user.")
-    if kind == "idle":
+    if kind == "gpu-idle":
         what = (f"your Slurm job {job_id} holds GPU {gpu} but nothing has run on it for the last "
                 f"{dur(span)} (allocated {dur(held_for)}). Job process: {proc}.")
     else:
         what = (f"your Slurm job {job_id} on GPU {gpu} has averaged {mean:.0f}% utilization "
-                f"over the last {dur(span)} (alert threshold {THRESH:.0f}%; allocated "
+                f"over the last {dur(span)} (alert threshold {CFG.gpu_thresh:.0f}%; allocated "
                 f"{dur(held_for)}). Job process: {proc}.")
-    return f"gpu-lock-monitor: {what} {ADVICE.format(pid=pid)}"
+    return f"resource-monitor: {what} {ADVICE.format(pid=pid)}"
 
 
 # --- agent hooks ---------------------------------------------------------------
 
 def write_json(path, obj):
-    tmp = path + ".gpu-lock-monitor.tmp"
+    tmp = path + ".resource-monitor.tmp"
     with open(tmp, "w") as f:
         json.dump(obj, f, indent=2)
     os.replace(tmp, path)
@@ -303,8 +320,9 @@ def install_agy_hooks():
         return  # half-written or hand-broken: don't make it worse
     # PreInvocation runs before every model call: cheap when nothing is pending.
     ours = {"PreInvocation": [{"type": "command", "command": f"bash {HOOK} agy", "timeout": 10}]}
-    if hooks.get("gpu-lock-monitor") != ours:
-        hooks["gpu-lock-monitor"] = ours
+    if "gpu-lock-monitor" in hooks or hooks.get("resource-monitor") != ours:
+        hooks.pop("gpu-lock-monitor", None)  # renamed to resource-monitor
+        hooks["resource-monitor"] = ours
         write_json(AGY_HOOKS, hooks)
         log(f"agy hooks installed in {AGY_HOOKS}")
 
@@ -334,7 +352,7 @@ def install_claude_hooks():
     changed = False
     for event, entry in ours.items():
         kept = [e for e in hooks.get(event, [])
-                if not any("gpu-lock-hook.sh" in x.get("command", "") for x in e.get("hooks", []))]
+                if not any(n in x.get("command", "") for x in e.get("hooks", []) for n in HOOK_NAMES)]
         new = kept + [entry]
         if hooks.get(event) != new:
             hooks[event], changed = new, True
@@ -359,7 +377,7 @@ def judge(gpu, g, alloc, now):
     """Status entry for an allocated card; appends an alert when one is due."""
     job = alloc.job
     alloc.samples.append((now, g["util"], len(g["procs"])))
-    while alloc.samples and alloc.samples[0][0] < now - WINDOW:
+    while alloc.samples and alloc.samples[0][0] < now - CFG.window:
         alloc.samples.popleft()
     # The job on the card is its biggest GPU process that belongs to the job, else any job process.
     jpids = job.pids or frozenset()
@@ -369,21 +387,21 @@ def judge(gpu, g, alloc, now):
     mean = sum(s[1] for s in alloc.samples) / len(alloc.samples)
     held_for = now - alloc.since
     state = "warming"
-    if held_for >= GRACE and len(alloc.samples) >= 3:
+    if held_for >= CFG.grace and len(alloc.samples) >= 3:
         if all(s[2] == 0 for s in alloc.samples):
             state = "idle"
-        elif mean < THRESH:
+        elif mean < CFG.gpu_thresh:
             state = "underused"
         else:
             state = "ok"
     cmd = cmdline(pid) if pid else "(job process not found)"
-    if state in ("idle", "underused") and now - alloc.alerted.get(state, -REPEAT) >= REPEAT:
+    if state in ("idle", "underused") and now - alloc.alerted.get(state, -CFG.repeat) >= CFG.repeat:
         alloc.alerted[state] = now
         span = now - alloc.samples[0][0]
-        append_alert({"time": time.time(), "kind": state, "gpu": gpu, "job": job.id, "pid": pid,
+        append_alert({"time": time.time(), "kind": f"gpu-{state}", "gpu": gpu, "job": job.id, "pid": pid,
                       "session": session, "job_dir": job_dir, "cwd": cwd(pid) if pid else None,
                       "cmd": cmd, "mean_util": round(mean, 1), "held_s": int(held_for),
-                      "message": message(state, gpu, job.id, pid, cmd, held_for, mean, span)})
+                      "message": message(f"gpu-{state}", gpu, job.id, pid, cmd, held_for, mean, span)})
         log(f"gpu{gpu} {state}: {mean:.0f}% over {dur(span)}, allocated {dur(held_for)}, "
             f"job {job.id}, pid {pid}, session {session}")
     return {"job": job.id, "pid": pid, "session": session, "job_dir": job_dir,
@@ -391,15 +409,15 @@ def judge(gpu, g, alloc, now):
 
 
 def run():
-    os.makedirs(DIR, exist_ok=True)
-    me = open(f"{DIR}/monitor.lock", "w")
+    os.makedirs(CFG.dir, exist_ok=True)
+    me = open(f"{CFG.dir}/monitor.lock", "w")
     try:
         fcntl.flock(me, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         log("already running")
         return 0
-    log(f"watching Slurm GPU jobs every {INTERVAL:g}s: alert below {THRESH:g}% mean over "
-        f"{WINDOW:g}s once a card is allocated {GRACE:g}s")
+    log(f"watching Slurm GPU jobs every {CFG.interval:g}s: alert below {CFG.gpu_thresh:g}% mean over "
+        f"{CFG.window:g}s once a card is allocated {CFG.grace:g}s")
     allocs = {}    # gpu -> Allocation
     outside = {}   # (gpu, pid, starttime) -> [first seen, last alert]
     settings_at = None
@@ -411,6 +429,8 @@ def run():
             settings_at = now
         try:
             gpus = sample_gpus()
+        except FileNotFoundError:
+            gpus = {}  # no nvidia-smi: a CPU-only pod, nothing to sample
         except (OSError, subprocess.SubprocessError, ValueError) as e:
             log(f"nvidia-smi failed: {e}")
             gpus = None
@@ -418,7 +438,7 @@ def run():
             jobs = slurm_gpu_jobs()
             # While Slurm is unavailable nothing is judged and no timer advances:
             # allocations, sample windows and outside-Slurm grace timers wait for it.
-            status = {"time": time.time(), "threshold": THRESH, "window": WINDOW,
+            status = {"time": time.time(), "threshold": CFG.gpu_thresh, "window": CFG.window,
                       "slurm": jobs is not None, "gpus": {}}
             live = set()
             for gpu, g in sorted(gpus.items()):
@@ -446,37 +466,39 @@ def run():
                     key = (gpu, pid, starttime(pid))
                     live.add(key)
                     seen = outside.setdefault(key, [now, None])
-                    if now - seen[0] >= UNLOCKED_GRACE and (seen[1] is None or now - seen[1] >= REPEAT):
+                    if now - seen[0] >= CFG.outside_grace and (seen[1] is None or now - seen[1] >= CFG.repeat):
                         seen[1] = now
                         session, job_dir = owner([pid])
                         cmd = cmdline(pid)
-                        append_alert({"time": time.time(), "kind": "outside-slurm", "gpu": gpu, "pid": pid,
+                        append_alert({"time": time.time(), "kind": "gpu-outside-slurm", "gpu": gpu, "pid": pid,
                                       "job": job.id if job else None, "session": session,
                                       "job_dir": job_dir, "cwd": cwd(pid), "cmd": cmd,
-                                      "message": message("outside-slurm", gpu, None, pid, cmd, now - seen[0], 0, 0)})
+                                      "message": message("gpu-outside-slurm", gpu, None, pid, cmd, now - seen[0], 0, 0)})
                         log(f"gpu{gpu} used outside Slurm by pid {pid}, session {session}")
             for key in set(outside) - live:
                 del outside[key]
-            tmp = f"{DIR}/status.json.tmp"
+            tmp = f"{CFG.dir}/status.json.tmp"
             with open(tmp, "w") as f:
                 json.dump(status, f, indent=1)
-            os.replace(tmp, f"{DIR}/status.json")
+            os.replace(tmp, f"{CFG.dir}/status.json")
         tick += 1
         if TICKS and tick >= TICKS:
             return 0
-        time.sleep(max(0.0, INTERVAL - (time.monotonic() - now)))
+        time.sleep(max(0.0, CFG.interval - (time.monotonic() - now)))
 
 
 def status():
-    raw = read(f"{DIR}/status.json")
+    raw = read(f"{CFG.dir}/status.json")
     if raw is None:
-        print(f"no {DIR}/status.json: is the monitor running? Start it: gpu-lock-monitor start")
+        print(f"no {CFG.dir}/status.json: is the monitor running? Start it: resource-monitor start")
         return 1
     s = json.loads(raw)
-    print(f"gpu-lock-monitor, {time.time() - s['time']:.0f}s ago: mean over {dur(s['window'])}, "
+    print(f"resource-monitor, {time.time() - s['time']:.0f}s ago: mean over {dur(s['window'])}, "
           f"alert below {s['threshold']:.0f}%")
     if not s.get("slurm", True):
         print("Slurm unavailable (scontrol missing or failing): allocations are kept and nothing is judged until Slurm is back")
+    if not s["gpus"]:
+        print("no GPUs")
     print(f"{'gpu':>3} {'now':>4} {'mean':>5} {'state':<13} {'alloc':>6} {'job':>6} {'session':<8} cmd")
     for gpu, g in sorted(s["gpus"].items(), key=lambda kv: int(kv[0])):
         mean = f"{g['mean_util']:.0f}%" if "mean_util" in g else "-"
@@ -486,24 +508,43 @@ def status():
     return 0
 
 
-def start():
-    os.makedirs(DIR, exist_ok=True)
-    with open(f"{DIR}/monitor.lock", "w") as f:
+def start(argv):
+    os.makedirs(CFG.dir, exist_ok=True)
+    with open(f"{CFG.dir}/monitor.lock", "w") as f:
         try:
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return 0  # already running
         fcntl.flock(f, fcntl.LOCK_UN)
-    with open(f"{DIR}/monitor.log", "a") as out:
-        subprocess.Popen([sys.executable, os.path.realpath(__file__), "run"], stdin=subprocess.DEVNULL,
+    with open(f"{CFG.dir}/monitor.log", "a") as out:
+        subprocess.Popen([sys.executable, os.path.realpath(__file__), "run", *argv], stdin=subprocess.DEVNULL,
                          stdout=out, stderr=out, start_new_session=True)
     return 0
 
 
+def parse_args(argv):
+    """(command, Config) from the command line; the flags are shared by every command."""
+    flags = argparse.ArgumentParser(add_help=False)
+    for f in dataclasses.fields(Config):
+        flags.add_argument(f"--{f.name.replace('_', '-')}", dest=f.name, type=f.type if f.type is str else float,
+                           default=f.default, help=f"(default {f.default})")
+    ap = argparse.ArgumentParser(prog="resource-monitor", description=__doc__.splitlines()[0])
+    sub = ap.add_subparsers(dest="command", required=True)
+    for name, doc in (("run", "run in the foreground (one instance per pod)"),
+                      ("start", "start the daemon in the background unless it runs"),
+                      ("status", "print the per-card status table")):
+        sub.add_parser(name, parents=[flags], help=doc, description=doc)
+    ns = vars(ap.parse_args(argv))
+    return ns.pop("command"), Config(**ns)
+
+
+def main(argv):
+    global CFG
+    command, CFG = parse_args(argv or ["status"])
+    if command == "start":
+        return start(argv[1:])
+    return {"run": run, "status": status}[command]()
+
+
 if __name__ == "__main__":
-    cmds = {"run": run, "status": status, "start": start}
-    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
-    if cmd not in cmds:
-        print(__doc__)
-        sys.exit(2)
-    sys.exit(cmds[cmd]())
+    sys.exit(main(sys.argv[1:]))

@@ -1,15 +1,15 @@
 #!/usr/bin/env bats
 
-# gpu-lock-monitor maps each GPU allocated to a Slurm job to the Claude Code
+# resource-monitor maps each GPU allocated to a Slurm job to the Claude Code
 # session whose job holds it and alerts that session when the card sits idle or
-# underused; gpu-lock-hook.sh delivers the alert. scontrol is a fake that serves
+# underused; resource-monitor-hook.sh delivers the alert. scontrol is a fake that serves
 # `show job -d` from $TMPD/jobs and `listpids` from $TMPD/pids; job processes
 # are sleeping processes. nvidia-smi is a fake that reports per-card utilization
 # from $TMPD/gpus and GPU processes from $TMPD/apps.
 
 DIR="$(cd "$(dirname "$BATS_TEST_FILENAME")/.." && pwd)"
-MON="$DIR/gpu-lock-monitor.py"
-HOOK="$DIR/gpu-lock-hook.sh"
+MON="$DIR/resource-monitor.py"
+HOOK="$DIR/resource-monitor-hook.sh"
 
 setup() {
     TMPD="$(mktemp -d)"
@@ -69,20 +69,20 @@ EOF
 on_card() { echo "$1, $2, 1000" >>"$TMPD/apps"; }
 
 monitor() {
-    env _GPU_MON_SCONTROL="$TMPD/scontrol" GPU_MON_DIR="$TMPD/run" _GPU_MON_SMI="$TMPD/smi" \
-        _GPU_MON_CLAUDE_SETTINGS="$TMPD/settings.json" _GPU_MON_AGY_HOOKS="$TMPD/gemini/config/hooks.json" GPU_MON_INTERVAL=0 GPU_MON_GRACE=0 \
-        GPU_MON_UNLOCKED_GRACE=0 _GPU_MON_TICKS=3 "$@" python3 "$MON" run
+    env _RES_MON_SCONTROL="$TMPD/scontrol" _RES_MON_SMI="$TMPD/smi" \
+        _RES_MON_CLAUDE_SETTINGS="$TMPD/settings.json" _RES_MON_AGY_HOOKS="$TMPD/gemini/config/hooks.json" \
+        _RES_MON_TICKS=3 "$@" python3 "$MON" run --dir "$TMPD/run" --interval 0 --grace 0 --outside-grace 0 $FLAGS
 }
 
 kinds() { python3 -c 'import json, sys; print(" ".join(f"{a["kind"]}:{a["gpu"]}" for a in map(json.loads, open(sys.argv[1]))))' "$1"; }
 
-hook() { printf '%s' "$2" | env GPU_MON_DIR="$TMPD/run" GPU_MON_WATCH_POLL=0.1 bash "$HOOK" "$1"; }
+hook() { printf '%s' "$2" | env _RES_MON_DIR="$TMPD/run" _RES_MON_WATCH_POLL=0.1 bash "$HOOK" "$1"; }
 
 @test "an underused GPU job alerts the session whose job holds it" {
     job 7 0 sess-a
     on_card GPU-a "$last"
     monitor
-    [ "$(kinds "$TMPD/run/alerts/sess-a.jsonl")" = "underused:0" ]
+    [ "$(kinds "$TMPD/run/alerts/sess-a.jsonl")" = "gpu-underused:0" ]
     grep -q '"pid": '"$last" "$TMPD/run/alerts/sess-a.jsonl"
     grep -q '"job": 7' "$TMPD/run/alerts/sess-a.jsonl"
     grep -q 'averaged 10% utilization' "$TMPD/run/alerts/sess-a.jsonl"
@@ -99,20 +99,20 @@ hook() { printf '%s' "$2" | env GPU_MON_DIR="$TMPD/run" GPU_MON_WATCH_POLL=0.1 b
 @test "a job holding a card with nothing on the card is idle" {
     job 7 0 sess-a
     monitor
-    [ "$(kinds "$TMPD/run/alerts/sess-a.jsonl")" = "idle:0" ]
+    [ "$(kinds "$TMPD/run/alerts/sess-a.jsonl")" = "gpu-idle:0" ]
 }
 
 @test "nothing is judged before the grace period" {
     JOB_START=$(date +%Y-%m-%dT%H:%M:%S) job 7 0 sess-a
     on_card GPU-a "$last"
-    monitor GPU_MON_GRACE=600
+    FLAGS="--grace 600" monitor
     [ ! -e "$TMPD/run/alerts/sess-a.jsonl" ]
 }
 
-@test "an alert repeats only after GPU_MON_REPEAT" {
+@test "an alert repeats only after --repeat" {
     job 7 0 sess-a
     on_card GPU-a "$last"
-    monitor _GPU_MON_TICKS=6
+    monitor _RES_MON_TICKS=6
     [ "$(wc -l <"$TMPD/run/alerts/sess-a.jsonl")" -eq 1 ]
 }
 
@@ -122,7 +122,7 @@ hook() { printf '%s' "$2" | env GPU_MON_DIR="$TMPD/run" GPU_MON_WATCH_POLL=0.1 b
     on_card GPU-a "$last"
     on_card GPU-b "$last"
     monitor
-    [ "$(kinds "$TMPD/run/alerts/sess-a.jsonl")" = "underused:0 underused:1" ]
+    [ "$(kinds "$TMPD/run/alerts/sess-a.jsonl")" = "gpu-underused:0 gpu-underused:1" ]
     [ "$(grep -c '"job": 7' "$TMPD/run/alerts/sess-a.jsonl")" -eq 2 ]
     [ ! -e "$TMPD/run/alerts/_unowned.jsonl" ]
 }
@@ -131,7 +131,7 @@ hook() { printf '%s' "$2" | env GPU_MON_DIR="$TMPD/run" GPU_MON_WATCH_POLL=0.1 b
     job 7 0,2-3 sess-a
     printf '0, GPU-a, 10\n1, GPU-b, 10\n2, GPU-c, 10\n3, GPU-d, 10\n' >"$TMPD/gpus"
     monitor
-    [ "$(kinds "$TMPD/run/alerts/sess-a.jsonl")" = "idle:0 idle:2 idle:3" ]
+    [ "$(kinds "$TMPD/run/alerts/sess-a.jsonl")" = "gpu-idle:0 gpu-idle:2 gpu-idle:3" ]
 }
 
 @test "a process on a card no job holds is outside Slurm" {
@@ -139,7 +139,7 @@ hook() { printf '%s' "$2" | env GPU_MON_DIR="$TMPD/run" GPU_MON_WATCH_POLL=0.1 b
     pids+=($!)
     on_card GPU-b $!
     monitor
-    [ "$(kinds "$TMPD/run/alerts/sess-b.jsonl")" = "outside-slurm:1" ]
+    [ "$(kinds "$TMPD/run/alerts/sess-b.jsonl")" = "gpu-outside-slurm:1" ]
     grep -q 'OUTSIDE Slurm' "$TMPD/run/alerts/sess-b.jsonl"
 }
 
@@ -148,7 +148,7 @@ hook() { printf '%s' "$2" | env GPU_MON_DIR="$TMPD/run" GPU_MON_WATCH_POLL=0.1 b
     job 8 1 sess-b
     on_card GPU-a "$last"
     monitor
-    [ "$(kinds "$TMPD/run/alerts/sess-b.jsonl")" = "outside-slurm:0 idle:1" ]
+    [ "$(kinds "$TMPD/run/alerts/sess-b.jsonl")" = "gpu-outside-slurm:0 gpu-idle:1" ]
     [ ! -e "$TMPD/run/alerts/sess-a.jsonl" ] || ! grep -q outside-slurm "$TMPD/run/alerts/sess-a.jsonl"
 }
 
@@ -159,7 +159,7 @@ hook() { printf '%s' "$2" | env GPU_MON_DIR="$TMPD/run" GPU_MON_WATCH_POLL=0.1 b
     printf '#!/bin/sh\nexit 1\n' >"$TMPD/scontrol"
     monitor
     [ ! -e "$TMPD/run/alerts/sess-b.jsonl" ]
-    run env GPU_MON_DIR="$TMPD/run" python3 "$MON" status
+    run python3 "$MON" status --dir "$TMPD/run"
     [[ $output == *"Slurm unavailable"* ]]
 }
 
@@ -178,8 +178,8 @@ fi
 exec "$TMPD/scontrol.ok" "\$@"
 EOF
     chmod +x "$TMPD/scontrol"
-    monitor _GPU_MON_TICKS=4
-    [ "$(kinds "$TMPD/run/alerts/sess-a.jsonl")" = "underused:0" ]
+    monitor _RES_MON_TICKS=4
+    [ "$(kinds "$TMPD/run/alerts/sess-a.jsonl")" = "gpu-underused:0" ]
 }
 
 @test "a failed listpids does not flag the job's own processes" {
@@ -197,21 +197,21 @@ EOF
 }
 
 @test "a missing scontrol does not crash the monitor" {
-    monitor _GPU_MON_SCONTROL="$TMPD/nonexistent"
+    monitor _RES_MON_SCONTROL="$TMPD/nonexistent"
     python3 -c 'import json, sys; assert json.load(open(sys.argv[1]))["slurm"] is False' "$TMPD/run/status.json"
 }
 
 @test "an agy job alerts its root conversation, even from a subagent" {
     job 7 0 "" ANTIGRAVITY_ROOT_CONVERSATION_ID=conv-root ANTIGRAVITY_CONVERSATION_ID=conv-sub
     monitor
-    [ "$(kinds "$TMPD/run/alerts/conv-root.jsonl")" = "idle:0" ]
+    [ "$(kinds "$TMPD/run/alerts/conv-root.jsonl")" = "gpu-idle:0" ]
     [ ! -e "$TMPD/run/alerts/conv-sub.jsonl" ]
 }
 
 @test "a job outside any session goes to the unowned log" {
     job 7 0 ""
     monitor
-    [ "$(kinds "$TMPD/run/alerts/_unowned.jsonl")" = "idle:0" ]
+    [ "$(kinds "$TMPD/run/alerts/_unowned.jsonl")" = "gpu-idle:0" ]
 }
 
 @test "hooks merge into settings idempotently, keeping the rest" {
@@ -223,7 +223,7 @@ import json, sys
 s = json.load(open(sys.argv[1]))
 assert s["theme"] == "dark"
 post = [h["command"] for e in s["hooks"]["PostToolUse"] for h in e["hooks"]]
-assert post[0] == "mine" and len(post) == 2 and post[1].endswith("gpu-lock-hook.sh PostToolUse"), post
+assert post[0] == "mine" and len(post) == 2 and post[1].endswith("resource-monitor-hook.sh PostToolUse"), post
 for event in ("SessionStart", "PreToolUse"):
     (entry,) = s["hooks"][event]
     assert entry["hooks"][0]["asyncRewake"] is True, entry
@@ -240,9 +240,9 @@ EOF
     python3 - "$TMPD/gemini/config/hooks.json" <<'EOF'
 import json, sys
 h = json.load(open(sys.argv[1]))
-assert set(h) == {"mine", "gpu-lock-monitor"}, h
-(entry,) = h["gpu-lock-monitor"]["PreInvocation"]
-assert entry["command"].endswith("gpu-lock-hook.sh agy"), entry
+assert set(h) == {"mine", "resource-monitor"}, h
+(entry,) = h["resource-monitor"]["PreInvocation"]
+assert entry["command"].endswith("resource-monitor-hook.sh agy"), entry
 EOF
 }
 
@@ -259,7 +259,7 @@ EOF
     run hook agy '{"conversationId": "conv-root", "hookEventName": "PreInvocation"}'
     python3 -c 'import json, sys
 (step,) = json.loads(sys.argv[1])["injectSteps"]
-assert step["systemMessage"]["systemMessage"].startswith("gpu-lock-monitor: your Slurm job 7 holds"), step' "$output"
+assert step["systemMessage"]["systemMessage"].startswith("resource-monitor: your Slurm job 7 holds"), step' "$output"
     run hook agy '{"conversationId": "conv-root"}'
     [ "$output" = "{}" ]
     run hook agy '{}'
@@ -282,7 +282,7 @@ assert step["systemMessage"]["systemMessage"].startswith("gpu-lock-monitor: your
     run hook PostToolUse '{"session_id": "sess-a", "agent_id": "sub1"}'
     [ -z "$output" ]
     run hook PostToolUse '{"session_id": "sess-a"}'
-    [[ $output == *'"additionalContext": "gpu-lock-monitor: your Slurm job 7 holds'* ]]
+    [[ $output == *'"additionalContext": "resource-monitor: your Slurm job 7 holds'* ]]
     run hook PostToolUse '{"session_id": "sess-a"}'
     [ -z "$output" ]
     run hook PostToolUse '{"session_id": "sess-other"}'
@@ -301,7 +301,7 @@ assert step["systemMessage"]["systemMessage"].startswith("gpu-lock-monitor: your
     monitor
     wait "$watcher" && rc=0 || rc=$?
     [ "$rc" -eq 2 ]
-    grep -q 'gpu-lock-monitor: your Slurm job 7 holds GPU 0' "$TMPD/err"
+    grep -q 'resource-monitor: your Slurm job 7 holds GPU 0' "$TMPD/err"
 }
 
 @test "the watcher exits when its session's claude process is gone" {
@@ -313,8 +313,77 @@ assert step["systemMessage"]["systemMessage"].startswith("gpu-lock-monitor: your
     job 7 0 sess-a
     on_card GPU-a "$last"
     monitor
-    run env GPU_MON_DIR="$TMPD/run" python3 "$MON" status
+    run python3 "$MON" status --dir "$TMPD/run"
     [ "$status" -eq 0 ]
     [[ ${lines[2]} == *"underused"*"sess-a"* ]]
     [[ ${lines[3]} == "  1  95%"*"free"* ]]
+}
+
+@test "flags override defaults" {
+    job 7 0 sess-a
+    run env _RES_MON_SCONTROL="$TMPD/scontrol" _RES_MON_SMI="$TMPD/smi" _RES_MON_TICKS=5 \
+        python3 "$MON" run --dir "$TMPD/m" --interval 0.1 --grace 0 --window 0.3 --gpu-thresh 50
+    [ "$status" -eq 0 ]
+    [ -f "$TMPD/m/status.json" ]
+    run python3 "$MON" run --help
+    for f in dir interval mem-interval window grace gpu-thresh cpu-thresh mem-thresh mem-over-grace repeat outside-grace; do
+        [[ $output == *"--$f "* ]] || { echo "missing --$f"; return 1; }
+    done
+}
+
+@test "GPU_MON_* environment is ignored" {
+    GPU_MON_DIR="$TMPD/x" run env _RES_MON_SCONTROL="$TMPD/scontrol" _RES_MON_SMI="$TMPD/smi" _RES_MON_TICKS=2 \
+        python3 "$MON" run --dir "$TMPD/m" --interval 0
+    [ ! -e "$TMPD/x" ]
+    [ -f "$TMPD/m/status.json" ]
+}
+
+seed_old_claude() {
+    cat >"$TMPD/settings.json" <<'EOF'
+{"hooks": {
+ "SessionStart": [{"hooks": [{"type": "command", "command": "bash /opt/gpu-lock-monitor/gpu-lock-hook.sh watch", "async": true}]}],
+ "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "bash /opt/gpu-lock-monitor/gpu-lock-hook.sh watch"}]}],
+ "PostToolUse": [{"hooks": [{"type": "command", "command": "bash /opt/gpu-lock-monitor/gpu-lock-hook.sh PostToolUse"}]},
+                 {"hooks": [{"type": "command", "command": "mine"}]}]}}
+EOF
+}
+
+@test "migration: claude hooks of the old name are replaced, idempotently" {
+    seed_old_claude
+    monitor
+    cp "$TMPD/settings.json" "$TMPD/first.json"
+    monitor
+    cmp "$TMPD/first.json" "$TMPD/settings.json"
+    python3 - "$TMPD/settings.json" <<'EOF'
+import json, sys
+s = json.load(open(sys.argv[1]))
+for event, entries in s["hooks"].items():
+    cmds = [h["command"] for e in entries for h in e["hooks"]]
+    assert not any("gpu-lock" in c for c in cmds), cmds
+    assert sum("resource-monitor-hook.sh" in c for c in cmds) == 1, (event, cmds)
+assert any(h["command"] == "mine" for e in s["hooks"]["PostToolUse"] for h in e["hooks"])
+EOF
+}
+
+@test "migration: agy hooks key of the old name is replaced" {
+    mkdir -p "$TMPD/gemini/config"
+    echo '{"gpu-lock-monitor": {"PreInvocation": []}, "mine": {}}' >"$TMPD/gemini/config/hooks.json"
+    monitor
+    python3 - "$TMPD/gemini/config/hooks.json" <<'EOF'
+import json, sys
+assert set(json.load(open(sys.argv[1]))) == {"mine", "resource-monitor"}
+EOF
+}
+
+@test "invalid settings.json is left untouched" {
+    printf '{"hooks": ' >"$TMPD/settings.json"
+    monitor
+    [ "$(cat "$TMPD/settings.json")" = '{"hooks": ' ]
+}
+
+@test "no nvidia-smi: runs, status says no GPUs" {
+    monitor _RES_MON_SMI=/nonexistent
+    run python3 "$MON" status --dir "$TMPD/run"
+    [ "$status" -eq 0 ]
+    [[ $output == *"no GPUs"* ]]
 }
