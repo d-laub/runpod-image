@@ -100,6 +100,14 @@ it asked for more than it needs, or tell the user which jobs hold what. A GPU
 showing 0% in `nvidia-smi` is still not yours to use: run on it only through a
 job that Slurm gave it to.
 
+A job that fits what is free starts at once, even behind waiting jobs. Once a job
+has waited an hour, Slurm holds the whole node for its planned start: later
+`sbatch` jobs then start only if their time limit ends before it. So pass
+`-t <minutes>` when you know a safe upper bound (the job is killed at the limit):
+short jobs can go first, and jobs needing many cores or GPUs get a planned start.
+Without limits on the running jobs, a large job can wait indefinitely while small
+ones keep arriving; tell the user if that happens.
+
 ## When Slurm is down
 
 `srun`/`squeue` fail or hang ("Unable to contact slurm controller"):

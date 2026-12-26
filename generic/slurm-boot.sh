@@ -165,7 +165,13 @@ GetEnvTimeout=0
 # slurmctld.log. sched_interval=-1 turns it off. The backfill pass starts all
 # queued jobs; bf_interval=1 runs it every second instead of every 30 s.
 # Waiting jobs then show reason None. Measured with slurm-wlm 23.11.4.
-SchedulerParameters=bf_interval=1,sched_interval=-1
+# Backfill plans a waiting job's start by reserving whole nodes. With one node,
+# one job waiting for a GPU held back every later job that could outlast its
+# planned start, CPU-only ones included. bf_min_age_reserve=3600 lets later jobs
+# that fit start until a job has waited an hour; then it gets its reservation,
+# so a job needing many GPUs or cores still gets its turn. That needs time limits
+# on the running jobs: with none, no start can be planned and nothing is reserved.
+SchedulerParameters=bf_interval=1,sched_interval=-1,bf_min_age_reserve=3600
 ReturnToService=2
 # Keep finished jobs for a day so scontrol show job still has their ExitCode.
 MinJobAge=86400
