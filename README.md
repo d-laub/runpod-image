@@ -29,7 +29,8 @@ CoreWeave node, with a Secret in place of RunPod template secrets and a
 | generic         | CPU     | `cpu`                            | `cpu-<build_id>`                  |
 
 `build_id` is `<inputs10>-t<dlaub-togo-sha7>`. `inputs10` hashes the build
-context (`generic/`) and the workflow file (base images, build args), so the id
+context (`generic/`), the workflow file (base images, build args) and Ubuntu's
+current OpenSSH version, so the id
 names everything that determines image content, not a commit. That keeps the
 tag immutable (upstream `dlaub-togo` can trigger a rebuild of an unchanged repo
 commit, see [CI](#ci)) and lets a PR's image be reused after merge.
@@ -59,6 +60,9 @@ docker build \
 
 `DLAUB_TOGO_REF` defaults to `main` locally; CI always pins a resolved SHA.
 
+SSH accepts keys only (`generic/sshd-key-only.conf`); the build fails if password
+login is on or OpenSSH is older than the `OPENSSH_VERSION` CI passes.
+
 ## CI
 
 [`.github/workflows/docker-image.yml`](.github/workflows/docker-image.yml) runs
@@ -68,8 +72,9 @@ in four jobs:
    image build but **gates** `promote`: `cpu-layout.sh` ships to
    `/etc/profile.d/`, so a regression in it breaks every login shell of every
    pod started from these images.
-2. **`resolve`**: resolves `d-laub/dlaub-togo@main` to a commit SHA, derives
-   `build_id`, then probes GHCR for `:{gpu,cpu}-<build_id>`.
+2. **`resolve`**: resolves `d-laub/dlaub-togo@main` to a commit SHA, looks up
+   Ubuntu's current OpenSSH version (so the daily run rebuilds when there is a
+   security update), derives `build_id`, then probes GHCR for `:{gpu,cpu}-<build_id>`.
 3. **`generic`** (only if either image is missing): builds the GPU/CPU images
    and pushes only the immutable `:{gpu,cpu}-<build_id>` tag. The resolved
    upstream SHA is passed as the `DLAUB_TOGO_REF` build-arg. The build cache

@@ -13,6 +13,9 @@
 #   DLAUB_TOGO_REF — upstream d-laub/dlaub-togo commit (or branch) to install.
 #                    CI pins a resolved SHA so an upstream change busts that
 #                    layer's cache; local builds default to the `main` tip.
+#   OPENSSH_VERSION — oldest OpenSSH package version to accept. CI passes
+#                    Ubuntu's current one, so a security update busts that
+#                    layer's cache; local builds take whatever apt offers.
 
 ARG BASE_IMAGE=runpod/base:1.0.3-cuda1281-ubuntu2404
 FROM ${BASE_IMAGE}
@@ -89,6 +92,26 @@ RUN for d in /root/.claude/skills /root/.gemini/config/skills /root/.config/open
 # SSH pubkey auth needs no special handling: HOME is the default /root, so
 # RunPod's setup_ssh writes $PUBLIC_KEY (one key per line) to /root/.ssh/
 # authorized_keys on the container fs, where perms satisfy sshd's StrictModes.
+#
+# Key-only login and Ubuntu's latest OpenSSH fixes (the base image lags). Late,
+# so an OpenSSH update rebuilds little. The package's install script generates
+# host keys; they must not ship, or every pod would share keys anyone can pull.
+# /start.sh generates them per pod when missing.
+COPY sshd-key-only.conf /etc/ssh/sshd_config.d/00-key-only.conf
+ARG OPENSSH_VERSION=
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends -o Dpkg::Options::=--force-confold \
+        openssh-client openssh-server \
+    && rm -rf /var/lib/apt/lists/* \
+    && for p in openssh-client openssh-server; do \
+        dpkg --compare-versions "$(dpkg-query -Wf '${Version}' "$p")" ge "${OPENSSH_VERSION:-0}" || exit 1; \
+    done \
+    && ssh-keygen -A && mkdir -p /run/sshd && sshd -T > /tmp/sshd.txt \
+    && for s in 'passwordauthentication no' 'kbdinteractiveauthentication no' \
+        'permitrootlogin without-password' 'pubkeyauthentication yes'; do \
+        grep -qx "$s" /tmp/sshd.txt || { echo "sshd: expected '$s'" >&2; exit 1; }; \
+    done \
+    && rm -f /tmp/sshd.txt /etc/ssh/ssh_host_*
 
 ENV PATH=/root/.pixi/bin:/root/.cargo/bin:${PATH}
 
