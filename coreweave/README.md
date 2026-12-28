@@ -14,7 +14,7 @@ ephemeral `/root` (the DVC remote is the durable store), and so do project
 checkouts, worktrees and pixi envs — see
 [`generic/CLAUDE.md`](../generic/CLAUDE.md#large-data-only-when-a-volume-is-attached).
 
-| Web terminal / SSH          | `kubectl exec`, or SSH over `kubectl port-forward` |
+| Web terminal / SSH          | `kubectl exec`, or [SSH](#ssh)                  |
 | Ephemeral `/root`           | Ephemeral `/root` (unchanged)                   |
 
 ## One-time setup
@@ -135,9 +135,41 @@ fills at 25 GiB/s, faster than any polling could catch a smaller tmpfs.
   `/workspace`, but not the DVC cache or a checkout — those come back from the
   DVC remote and from git.
 
-## SSH (VS Code / Zed Remote-SSH)
+## Can't reach the pod
+
+`kubectl exec`, `logs` and `port-forward` all go through CoreWeave's
+`konnectivity-agent`. When it breaks they fail with `proxy error from
+konnectivity-server ... 503`, while the pod keeps running.
+
+1. Check the pod: `kubectl get pod dev`. `Running` with 0 restarts means it did
+   not crash. **Don't recreate it**, that wipes `/root`.
+2. Get in with direct SSH: `ssh coreweave-dev` (set up [below](#ssh)). If it
+   times out, your IP probably changed: re-run `coreweave/ssh-access.sh`.
+3. Check the agent: `kubectl get pods -n kube-system | grep konnectivity`. On a
+   one-node cluster one of the two replicas is always `Pending`, because both
+   need the same host ports. If none is `1/1` for 15 minutes, contact CoreWeave
+   support.
+4. See what the node was doing: `/workspace/pod-load/<UTC date>.log`, written
+   every 30 s by [`load-recorder.sh`](load-recorder.sh). A high `blocked=` count
+   on `xfs_*`, `do_rmdir` or `__flush_work` means many processes are waiting on
+   the local filesystem, even if `io=` is near 0.
+
+## SSH
 
 Needs `PUBLIC_KEY` in the Secret; `/start.sh` then starts `sshd`.
+
+### Direct (works while the tunnel is down)
+
+```bash
+coreweave/ssh-access.sh   # allows your current public IP, prints the ~/.ssh/config entry
+```
+
+This creates a public LoadBalancer ([`ssh-service.yaml`](ssh-service.yaml))
+that accepts connections from that one IP. Re-run it when your IP changes, or
+after recreating the pod (new host key). The address stays the same until you
+delete the Service, and it bills until then: `kubectl delete svc dev-ssh`.
+
+### Over port-forward (no public IP, needs the tunnel)
 
 ```bash
 kubectl port-forward pod/dev 2222:22
@@ -147,7 +179,7 @@ ssh -p 2222 root@localhost
 `~/.ssh/config` entry for editors:
 
 ```
-Host coreweave-dev
+Host coreweave-dev-forward
     HostName localhost
     Port 2222
     User root

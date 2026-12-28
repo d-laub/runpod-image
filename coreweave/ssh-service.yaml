@@ -1,0 +1,23 @@
+# Direct SSH to the dev pod, for when the konnectivity tunnel is down. kubectl
+# exec, logs and port-forward all use that tunnel; this Service doesn't.
+#
+# Apply it with ssh-access.sh, not `kubectl apply`: the script swaps in your
+# current IP. The placeholder below (TEST-NET-1, never routed) admits nobody,
+# and no real IP belongs in this public repo. Left out of kustomization.yaml so
+# `kubectl apply -k` can't reset the live range to the placeholder.
+#
+# The public IP bills until the Service is deleted, even with no pod running.
+apiVersion: v1
+kind: Service
+metadata:
+  name: dev-ssh
+  annotations:
+    service.beta.kubernetes.io/coreweave-load-balancer-type: public
+spec:
+  type: LoadBalancer
+  externalTrafficPolicy: Local
+  loadBalancerSourceRanges: [192.0.2.1/32]
+  selector:
+    app.kubernetes.io/name: dev
+  ports:
+    - { name: ssh, port: 22, targetPort: 22, protocol: TCP }
