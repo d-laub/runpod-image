@@ -10,6 +10,8 @@ apiVersion: v1
 kind: Pod
 metadata:
   name: dev
+  labels:
+    app.kubernetes.io/name: dev  # selected by ssh-service.yaml
 spec:
   nodeSelector:
     node.kubernetes.io/instance-type: rtxp6000-8x
@@ -19,12 +21,16 @@ spec:
       image: ghcr.io/d-laub/runpod-image:gpu
       imagePullPolicy: Always
       # pod-guard.sh pauses work before a full disk or an OOM kills the pod
-      # (see the script). Restarted if it dies; /start.sh stays the main process.
+      # (see the script); load-recorder.sh logs load to /workspace. Both are
+      # restarted if they die; /start.sh stays the main process.
       # `args` replaces only the image's Cmd, keeping nvidia_entrypoint.sh.
       args:
         - /bin/bash
         - -c
-        - (while :; do bash /opt/pod-guard/pod-guard.sh; sleep 5; done) & exec /start.sh
+        - >-
+          (while :; do bash /opt/pod-guard/pod-guard.sh; sleep 5; done) &
+          (while :; do bash /opt/pod-guard/load-recorder.sh; sleep 5; done) &
+          exec /start.sh
       # optional: the pod starts without the Secret, with the matching
       # features inert (same contract as RunPod template secrets).
       # py-spy/gdb on running processes: the node's kernel.yama.ptrace_scope=1

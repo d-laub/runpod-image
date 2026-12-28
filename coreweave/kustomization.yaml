@@ -9,7 +9,7 @@ configMapGenerator:
   - name: pod-guard
     # pod-guard.sh installs claude-hook.sh from its own directory, and silently
     # skips the agent hooks if it isn't there.
-    files: [pod-guard.sh, claude-hook.sh]
+    files: [pod-guard.sh, claude-hook.sh, load-recorder.sh]
 generatorOptions:
   # A fixed name keeps the Pod spec unchanged when only the script changes.
   disableNameSuffixHash: true
