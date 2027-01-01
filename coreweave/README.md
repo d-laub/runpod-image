@@ -41,7 +41,9 @@ checkouts, worktrees and pixi envs — see
    kubectl create secret generic runpod-image-secrets --from-env-file=.env.coreweave
    ```
 
-   To change it later, delete and recreate it, then recreate the pod.
+   An env file allows one line per value, so it can't hold several SSH keys:
+   set those [separately](#ssh-keys), and again if you ever delete and recreate
+   the Secret. Other changes take effect when the pod is recreated.
 
 ## Daily use
 
@@ -158,6 +160,25 @@ konnectivity-server ... 503`, while the pod keeps running.
 
 Needs `PUBLIC_KEY` in the Secret; `/start.sh` then starts `sshd`.
 
+### SSH keys
+
+Use a P-384 key (`ssh-keygen -t ecdsa -b 384`). NIST deprecated Ed25519 and
+P-256 on 2026-12-30 and disallows them for new signatures after 2027.
+Post-quantum keys (`ssh-mldsa44-ed25519`) need OpenSSH 10.6 or later; the image
+has Ubuntu 24.04's 9.6.
+
+`PUBLIC_KEY` holds every allowed key, one per line. To add or remove one, put
+the full list in a file and replace the value; other Secret values are kept:
+
+```bash
+cat ~/.ssh/id_ecdsa_p384.pub > keys.pub   # append any others with >>
+kubectl patch secret runpod-image-secrets --type merge \
+    -p "$(jq -n --rawfile k keys.pub '{stringData: {PUBLIC_KEY: $k}}')"
+```
+
+The pod reads it only at startup. For a running pod, also edit
+`/root/.ssh/authorized_keys`, and test the new key before removing the old one.
+
 ### Direct (works while the tunnel is down)
 
 ```bash
@@ -168,6 +189,9 @@ This creates a public LoadBalancer ([`ssh-service.yaml`](ssh-service.yaml))
 that accepts connections from that one IP. Re-run it when your IP changes, or
 after recreating the pod (new host key). The address stays the same until you
 delete the Service, and it bills until then: `kubectl delete svc dev-ssh`.
+
+Keep the IP limit at least until the image can use post-quantum keys. It is a
+second barrier if a key type turns out to be weak.
 
 ### Over port-forward (no public IP, needs the tunnel)
 
